@@ -462,8 +462,15 @@ async def _run_validate(cfg, candidate, existing):
     """P4: the app's validate function. Returns (config, problems).
     Fail-closed: a raise rejects (its message is the problem), a malformed
     return rejects -- no valid config means no write."""
+    return await _run_hook(cfg.validate, dict(candidate), existing)
+
+
+async def _run_hook(hook, *args, what="validate function"):
+    """Call an app hook ``hook(*args) -> (value, problems)``, sync or async.
+    Fail-closed: a raise rejects with its message, a malformed return
+    rejects, and a non-dict value without problems rejects."""
     try:
-        result = cfg.validate(dict(candidate), existing)
+        result = hook(*args)
         if asyncio.iscoroutine(result):
             result = await result
     except Exception as e:
@@ -474,14 +481,14 @@ async def _run_validate(cfg, candidate, existing):
         or not isinstance(result[1], (list, tuple))
     ):
         return None, [
-            "the app's validate function must return (config, problems)"
+            f"the app's {what} must return (config, problems)"
         ]
     config, problems = result
     if problems:
         return None, [str(p) for p in problems]
     if not isinstance(config, dict):
         return None, [
-            "the app's validate function returned no config and no problems"
+            f"the app's {what} returned no config and no problems"
         ]
     return dict(config), []
 
@@ -1173,6 +1180,41 @@ async def delete_asset(store, cfg, asset_name, expected_tsp=None,
 # RPC wrapping
 # --------------------------------------------------------------------------
 
+def _rpc_wrap(op, positional, mutating, lock, notify):
+    """One WAMP endpoint around ``op``: tolerates every calling convention,
+    serializes mutations behind ``lock``, masks secret placeholders in the
+    response and NEVER raises -- an unexpected error becomes an
+    internal_error response plus an error-level operator toast."""
+    async def handler(*args, **kwargs):
+        try:
+            params = coerce_rpc_args(args, kwargs, positional)
+            if mutating:
+                async with lock:
+                    return mask_secrets(await op(**params))
+            return mask_secrets(await op(**params))
+        except TypeError as e:
+            return _rejected(
+                "invalid_value",
+                [f"unexpected or missing parameters: {e}"],
+                "Check the tool's parameter schema and retry.",
+            )
+        except Exception as e:  # never surface a raw WAMP error
+            await notify(
+                f"config tool internal error: {type(e).__name__}: {e}",
+                level="error",
+                user_message=(
+                    "The AI assistant's configuration tool hit an "
+                    "internal error."
+                ),
+            )
+            return _failed(
+                "internal_error", f"{type(e).__name__}: {e}",
+                "This is a tool bug, not your input - you may retry "
+                "once; report it if it persists.",
+            )
+    return handler
+
+
 def rpc_handlers(store, cfg):
     """The WAMP endpoints, keyed by operation name. Every handler tolerates
     every calling convention, serializes mutations behind the registration's
@@ -1180,34 +1222,7 @@ def rpc_handlers(store, cfg):
     response plus an error-level operator toast."""
 
     def wrap(op, positional, mutating):
-        async def handler(*args, **kwargs):
-            try:
-                params = coerce_rpc_args(args, kwargs, positional)
-                if mutating:
-                    async with cfg.lock:
-                        return mask_secrets(await op(**params))
-                return mask_secrets(await op(**params))
-            except TypeError as e:
-                return _rejected(
-                    "invalid_value",
-                    [f"unexpected or missing parameters: {e}"],
-                    "Check the tool's parameter schema and retry.",
-                )
-            except Exception as e:  # never surface a raw WAMP error
-                await store.notify(
-                    f"config tool internal error: {type(e).__name__}: {e}",
-                    level="error",
-                    user_message=(
-                        "The AI assistant's configuration tool hit an "
-                        "internal error."
-                    ),
-                )
-                return _failed(
-                    "internal_error", f"{type(e).__name__}: {e}",
-                    "This is a tool bug, not your input - you may retry "
-                    "once; report it if it persists.",
-                )
-        return handler
+        return _rpc_wrap(op, positional, mutating, cfg.lock, store.notify)
 
     async def _list(include_deleted=False):
         value, problem = _parse_bool_param(include_deleted, "include_deleted")

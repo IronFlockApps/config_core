@@ -6,6 +6,8 @@ writes, soft delete, verification, never-raise agent responses).
 ``register_asset_tools`` is the collector preset (assets, the read-only
 datapoints catalog, datapoint_settings, assetstatus);
 ``register_config_tools`` manages any named-row config table.
+``register_asset_model_tools`` serves the asset model of collector_core >= 4.0
+(connections, asset types as YAML, assets keyed by generated ids).
 See README.md for the full contract.
 """
 
@@ -19,10 +21,17 @@ from .handlers import (
     ASSET_NAME_PATTERN,
     coerce_rpc_args,
 )
+from .model_rows import (
+    DATAPOINT_ID_PATTERN,
+    datapoint_id_from_name,
+)
 from .register import (
     DEFAULT_TOPICS,
+    MODEL_TOPICS,
+    register_asset_model_tools,
     register_asset_tools,
     register_config_tools,
+    write_preset_type,
 )
 from .submit import (
     SubmitFeedback,
@@ -32,12 +41,17 @@ from .submit import (
 __all__ = [
     "__version__",
     "ASSET_NAME_PATTERN",
+    "DATAPOINT_ID_PATTERN",
     "DEFAULT_TOPICS",
+    "MODEL_TOPICS",
     "RECOMMENDED_PROMPT_GUIDANCE",
     "SQL_DIAGNOSTICS_GUIDANCE",
     "coerce_rpc_args",
+    "datapoint_id_from_name",
+    "register_asset_model_tools",
     "register_asset_tools",
     "register_config_tools",
+    "write_preset_type",
     "SubmitFeedback",
     "submitted_by_person",
 ]

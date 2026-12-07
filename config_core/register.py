@@ -18,6 +18,13 @@ Two entry points, one wire contract:
   vocabulary (topics ``app_assets.*``, parameter ``asset_name``, response
   fields) is deliberately the same, so agent tool schemas are identical for
   both.
+
+A third entry point serves the asset model of collector_core >= 4.0:
+
+* ``register_asset_model_tools`` -- connections, asset types (as YAML
+  documents) and assets with their own datapoint rows, keyed by generated
+  ids, on their own topics (``MODEL_TOPICS``). ``write_preset_type`` is the
+  seam through which the app's own code writes preset types.
 """
 
 import os
@@ -29,6 +36,9 @@ from .handlers import (
     _generic_hints,
     rpc_handlers,
 )
+from .model import ModelConfig, model_handlers
+from .model import write_preset_type as _write_preset_type
+from .model_store import ModelStore
 from .store import AssetStore
 
 DEFAULT_TOPICS = {
@@ -43,6 +53,26 @@ DEFAULT_TOPICS = {
 
 # The operations a generic entity has -- everything but the datapoint tools.
 _CRUD_OPS = ("list", "get", "create", "update", "delete")
+
+# The asset-model tools (register_asset_model_tools): operation -> topic.
+MODEL_TOPICS = {
+    "list_connections": "app_connections.list",
+    "get_connection": "app_connections.get",
+    "create_connection": "app_connections.create",
+    "update_connection": "app_connections.update",
+    "delete_connection": "app_connections.delete",
+    "list_types": "app_asset_types.list",
+    "get_type": "app_asset_types.get",
+    "put_type": "app_asset_types.put",
+    "delete_type": "app_asset_types.delete",
+    "list_assets": "app_asset_instances.list",
+    "get_asset": "app_asset_instances.get",
+    "create_asset": "app_asset_instances.create",
+    "update_asset": "app_asset_instances.update",
+    "set_asset_datapoints": "app_asset_instances.set_datapoints",
+    "delete_asset": "app_asset_instances.delete",
+    "create_asset_with_connection": "app_asset_instances.create_with_connection",
+}
 
 
 async def register_asset_tools(ironflock, validate, topics=DEFAULT_TOPICS,
@@ -196,22 +226,137 @@ async def register_config_tools(ironflock, validate, table, *,
                            make_tools)
 
 
+async def register_asset_model_tools(ironflock, *, connection_columns=(),
+                                     validate_connection=None,
+                                     validate_datapoint=None,
+                                     secret_columns=(), topics=None,
+                                     name_pattern=ASSET_NAME_PATTERN,
+                                     max_connections=200, max_assets=1000,
+                                     max_types=500, foreign_parents=False,
+                                     device_key=None):
+    """Register the asset-model tools (collector_core >= 4.0 tables:
+    ``connections``, ``asset_types``, ``asset_type_datapoints``,
+    ``asset_instances``, ``asset_datapoints``; ``resolved_datapoints`` and
+    ``asset_status`` are only read). Returns the list of topics that FAILED
+    to register (empty = success). Never raises.
+
+    The app contributes:
+
+    * ``connection_columns`` -- its own columns of ``connections`` (driver,
+      host, port, ...). The core's are ``name``, ``collect_interval``,
+      ``enabled`` and ``demo_mode``; ``connection_id`` and ``gateway_id``
+      are set by the tools. Any other column is rejected.
+    * ``validate_connection(config, existing) -> (config, problems)`` --
+      sync or async, the contract of ``register_asset_tools``' validate:
+      ``config`` is the full candidate connection row, ``existing`` the
+      stored row or None. Return the (normalized) row or the problems.
+    * ``validate_datapoint(datapoint, context) -> (datapoint, problems)`` --
+      sync or async, called for every datapoint row a tool writes, of a type
+      or of an asset. ``datapoint`` holds the columns of the row (the core's
+      plus ``protocol``, a dict; ``change_detection`` on an asset).
+      ``context``: ``level`` ("type" or "asset"), ``datapoint_id``,
+      ``driver`` and ``connection`` (None for a type datapoint and for an
+      asset without a connection), ``asset_type_id``, ``asset`` (None for a
+      type) and ``merged`` (the row over what the type says, as the gateway
+      will merge it). A type datapoint's address may hold ``{name}``
+      placeholders.
+    * ``secret_columns`` -- its ``secret: true`` connection columns: never
+      echoed back, nulled on delete.
+
+    ``topics`` may be a partial dict over ``MODEL_TOPICS``; an operation
+    mapped to None is skipped. ``name_pattern`` is the rule for connection
+    and asset names. ``max_connections`` caps the connections per gateway,
+    ``max_assets`` and ``max_types`` the live assets and types of the
+    project. ``foreign_parents=True`` accepts a ``parent_asset_id`` that is
+    not an asset of this app (a UUID of another collector's asset).
+    ``device_key`` defaults to the DEVICE_KEY env var.
+    """
+    merged = dict(MODEL_TOPICS)
+    merged.update(topics or {})
+    wanted = {op: topic for op, topic in merged.items()
+              if op in MODEL_TOPICS and topic}
+    for label, hook in (("validate_connection", validate_connection),
+                        ("validate_datapoint", validate_datapoint)):
+        if hook is not None and not callable(hook):
+            await _notify_failure(
+                ironflock,
+                f"config tools not registered: {label} must be a callable",
+            )
+            return sorted(wanted.values())
+
+    def build(device_key_int):
+        store = ModelStore(ironflock, device_key_int)
+        cfg = ModelConfig(
+            connection_columns=connection_columns,
+            validate_connection=validate_connection,
+            validate_datapoint=validate_datapoint,
+            secret_columns=secret_columns, name_pattern=name_pattern,
+            max_connections=max_connections, max_assets=max_assets,
+            max_types=max_types, foreign_parents=foreign_parents,
+        )
+        return store, model_handlers(store, cfg)
+
+    device_key_int = await _device_key(ironflock, device_key)
+    if device_key_int is None:
+        return sorted(wanted.values())
+    _, handlers = build(device_key_int)
+    return await _register_handlers(ironflock, wanted, handlers)
+
+
+async def write_preset_type(ironflock, document, *, preset, preset_version,
+                            validate_datapoint=None, dry_run=False,
+                            configured_by="preset", device_key=None):
+    """Write one preset type -- the seam for the app's OWN code; the RPC
+    tools refuse to write or change preset rows.
+
+    ``document`` is a type document (YAML text or a dict) with the type's
+    fixed ``id`` (any text without spaces, not necessarily a UUID). The type
+    row gets ``preset`` and ``preset_version``; its datapoint list is
+    replaced like put_type does, so loading a newer version of a preset
+    updates the same type, and writing the same version again writes
+    nothing. A user type with the same id is refused. Rows are stamped
+    ``configured_by`` (default "preset"). Returns the put_type response
+    dict; never raises."""
+    device_key_int = await _device_key(ironflock, device_key, notify=False)
+    if device_key_int is None:
+        return {"ok": False, "status": "failed", "code": "internal_error",
+                "error": "DEVICE_KEY unavailable",
+                "hint": "Pass device_key or run on a device."}
+    store = ModelStore(ironflock, device_key_int)
+    cfg = ModelConfig(validate_datapoint=validate_datapoint)
+    try:
+        return await _write_preset_type(store, cfg, document, preset,
+                                        preset_version, dry_run=dry_run,
+                                        configured_by=configured_by)
+    except Exception as e:
+        return {"ok": False, "status": "failed", "code": "internal_error",
+                "error": f"{type(e).__name__}: {e}",
+                "hint": "This is a library bug; report it."}
+
+
+async def _device_key(ironflock, device_key, notify=True):
+    """The device key as an int, or None after a failure toast."""
+    if device_key is None:
+        device_key = os.environ.get("DEVICE_KEY")
+    try:
+        return int(device_key)
+    except (TypeError, ValueError):
+        if notify:
+            await _notify_failure(
+                ironflock,
+                f"config tools not registered: DEVICE_KEY unavailable "
+                f"({device_key!r})",
+            )
+        return None
+
+
 async def _register(ironflock, validate, wanted, device_key, make_tools):
     """Shared registration loop: resolve the device key, check validate,
     build the tools, register every wanted topic. Returns the failed
     topics."""
+    device_key = await _device_key(ironflock, device_key)
     if device_key is None:
-        device_key = os.environ.get("DEVICE_KEY")
-    try:
-        device_key = int(device_key)
-    except (TypeError, ValueError):
-        failed = sorted(wanted.values())
-        await _notify_failure(
-            ironflock,
-            f"config tools not registered: DEVICE_KEY unavailable "
-            f"({device_key!r})",
-        )
-        return failed
+        return sorted(wanted.values())
     if not callable(validate):
         failed = sorted(wanted.values())
         await _notify_failure(
@@ -222,8 +367,12 @@ async def _register(ironflock, validate, wanted, device_key, make_tools):
         return failed
 
     store, cfg = make_tools(device_key)
-    handlers = rpc_handlers(store, cfg)
+    return await _register_handlers(ironflock, wanted, rpc_handlers(store, cfg))
 
+
+async def _register_handlers(ironflock, wanted, handlers):
+    """Register every wanted ``{op: topic}`` with its handler. Returns the
+    failed topics and toasts once about them."""
     failed, reasons = [], []
     for op, topic in wanted.items():
         try:

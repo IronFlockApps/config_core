@@ -21,6 +21,9 @@ Models the platform semantics the library depends on, honestly:
 - ``secret_columns`` ({table: {column, ...}}) models ``secret: true``
   columns: rows store the real value, getHistory returns the placeholder
   "__secret__" for every non-null one (ironflock.types.SECRET_PLACEHOLDER).
+- ``identity_keys`` ({table: (column, ...)}) overrides a table's entity key:
+  the asset-model suite keys ``connections`` by ``connection_id``, while the
+  generic-tools suite uses a ``connections`` table keyed like ``assets``.
 """
 
 import asyncio
@@ -33,7 +36,17 @@ IDENTITY_KEYS = {
     "gateways": ("gateway_name",),
     # a generic (register_config_tools) table used by the test suite
     "connections": ("gateway_id", "asset_name"),
+    # the asset model (collector_core >= 4.0); its connections table is
+    # keyed by connection_id via FakeIronflock(identity_keys=MODEL_KEYS)
+    "asset_types": ("asset_type_id",),
+    "asset_type_datapoints": ("asset_type_id", "datapoint_id"),
+    "asset_instances": ("asset_id",),
+    "asset_datapoints": ("asset_id", "datapoint_id"),
+    "resolved_datapoints": ("asset_id", "datapoint_id"),
+    "asset_status": ("asset_id",),
 }
+
+MODEL_KEYS = {"connections": ("connection_id",)}
 
 
 def _norm_key(value):
@@ -45,14 +58,16 @@ def _norm_key(value):
         return str(value)
 
 
-def _identity(table, row):
-    return tuple(_norm_key(row.get(k)) for k in IDENTITY_KEYS.get(table, ("tsp",)))
+def _identity(table, row, keys=None):
+    keys = keys if keys is not None else IDENTITY_KEYS
+    return tuple(_norm_key(row.get(k)) for k in keys.get(table, ("tsp",)))
 
 
 class FakeIronflock:
     def __init__(self, device_key=471, none_mode=False, defer_visibility=False,
-                 secret_columns=None):
+                 secret_columns=None, identity_keys=None):
         self.device_key = device_key
+        self.identity_keys = {**IDENTITY_KEYS, **(identity_keys or {})}
         self.secret_columns = {
             table: set(columns)
             for table, columns in (secret_columns or {}).items()
@@ -123,13 +138,13 @@ class FakeIronflock:
     def _carry_over_base(self, table, payload):
         """The previous latest row of the payload's identity (committed or
         pending), or None -- the fleetdb carry-over merge base."""
-        identity = _identity(table, payload)
+        identity = _identity(table, payload, self.identity_keys)
         base = None
         for row in self.tables.get(table, []):
-            if _identity(table, row) == identity:
+            if _identity(table, row, self.identity_keys) == identity:
                 base = row
         for pending_table, row in self.pending:
-            if pending_table == table and _identity(table, row) == identity:
+            if pending_table == table and _identity(table, row, self.identity_keys) == identity:
                 base = row
         return base
 
@@ -170,7 +185,7 @@ class FakeIronflock:
         if latest_mode:
             by_identity = {}
             for row in rows:  # insertion order == commit order
-                by_identity[_identity(table, row)] = row
+                by_identity[_identity(table, row, self.identity_keys)] = row
             rows = list(by_identity.values())
         secret = self.secret_columns.get(table, set())
         if secret:

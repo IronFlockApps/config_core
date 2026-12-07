@@ -4,7 +4,7 @@ Agent-facing **configuration tools** for IronFlock apps: WAMP RPCs that let
 the platform's AI agents list, inspect, create, update and delete an app's
 config rows on the gateway the agent targets.
 
-Two entry points, one wire contract:
+Three entry points. The first two share one wire contract:
 
 - **`register_asset_tools`** — the collector preset (MTConnect, Modbus,
   BACnet, IO-Link, PLC, …, on collector_core v3): manages the `assets`
@@ -19,6 +19,13 @@ Two entry points, one wire contract:
 Both register the same topics with the same parameter names and response
 envelope, so agent tool schemas and prompts written for one work for the
 other.
+
+- **`register_asset_model_tools`** — the asset model of collector_core 4.0
+  (connections, asset types written as YAML, assets keyed by generated ids,
+  their own datapoint rows), on topics of its own. A collector moves to it
+  when it moves to collector_core 4.0; until then it keeps
+  `register_asset_tools`. See
+  [Asset-model tools](#asset-model-tools-register_asset_model_tools).
 
 ## Ownership principle
 
@@ -137,6 +144,396 @@ Everything else in this README — the validate contract, response envelope,
 write semantics, secret scan, concurrency — applies to both entry points;
 collector-only behavior is marked as such.
 
+## Asset-model tools (`register_asset_model_tools`)
+
+For collectors on collector_core >= 4.0, whose configuration lives in the
+tables of the asset model instead of one `assets` row per connection:
+
+| Table | Key | Writer | What the tools do with it |
+|---|---|---|---|
+| `connections` | `connection_id` | the board and these tools | create, change, delete, list |
+| `asset_types` | `asset_type_id` | the board and these tools (preset rows: the app, see below) | write and read as a YAML document, delete, list |
+| `asset_type_datapoints` | `asset_type_id`, `datapoint_id` | as `asset_types` | written with the type's document |
+| `asset_instances` | `asset_id` | the board and these tools | create, change, delete, list, read |
+| `asset_datapoints` | `asset_id`, `datapoint_id` | the board and these tools | add, change, remove rows of one asset |
+| `resolved_datapoints` | `asset_id`, `datapoint_id` | the gateway | read (`get_asset`) |
+| `asset_status` | `asset_id` | the gateway | read (`get_asset`, the lists) |
+
+The tables are entity tables: every write appends a row, a column the row
+leaves out keeps its value (fleetdb carry-over), an explicit null clears it,
+and a delete is a row with `deleted: true`. Every row the tools write
+carries `configured_by` and `deleted: false` (or `true`).
+
+### Wiring
+
+```python
+from config_core import register_asset_model_tools
+
+failed = await register_asset_model_tools(
+    collector.ironflock,
+    connection_columns=("driver", "host", "port", "rack", "slot", "slave_id",
+                        "endpoint_url", ...),   # the app's own columns
+    validate_connection=validate_connection,    # optional, see below
+    validate_datapoint=validate_datapoint,      # optional, see below
+    # secret_columns=(), topics=None, name_pattern=ASSET_NAME_PATTERN,
+    # max_connections=200, max_assets=1000, max_types=500,
+    # foreign_parents=False, device_key=None,
+)
+```
+
+It returns the topics that failed to register (empty = success) and never
+raises, like the other entry points. It can run next to
+`register_asset_tools`: the topics do not overlap.
+
+- `connection_columns` — the app's columns of `connections`. The core's
+  are `name`, `collect_interval`, `enabled` and `demo_mode`;
+  `connection_id`, `gateway_id`, `configured_by` and `deleted` are set by
+  the tools. Any other column is rejected (with a "did you mean").
+- `secret_columns` — `secret: true` connection columns: a placeholder or
+  `"(set)"` echo is never written back, responses show `"(set)"`, a delete
+  nulls them (the `clear_on_delete` of the other entry points).
+- `name_pattern` — the rule for connection and asset names
+  (`ASSET_NAME_PATTERN` by default; the Industrial Collector passes its own).
+- `foreign_parents` — accept a `parent_asset_id` that is not an asset of
+  this app, if it is a UUID (an asset of another collector, decision D11).
+- `max_connections` caps the live connections per gateway, `max_assets`
+  and `max_types` the live assets and types of the project.
+
+### Which gateway, which rows
+
+The RPC URIs are device-scoped, so every call runs on one gateway. Types
+and assets belong to the project (an asset has no `gateway_id`; it reaches
+its gateway through its connection), connections to a gateway:
+
+- **Reads** are project-wide: `list_connections` shows this gateway's
+  connections (`all_gateways: true` shows all), the other lists show
+  everything.
+- **Connections** are created on the gateway the call runs on
+  (`gateway_id` = its device key) and changed or deleted only through that
+  gateway. Moving a connection to another gateway is a board action;
+  `gateway_id` is refused unless it echoes this gateway.
+- **Assets** are changed through the gateway of their connection: an asset
+  whose connection, before or after the change, is on another gateway is
+  refused with `other_gateway` and the gateway named. An asset without a
+  connection (one that only groups its parts) can be changed anywhere.
+- **Types** can be written through any gateway.
+
+### Ids and names
+
+- **Connections, types, assets:** a UUID the tool generates when the
+  caller gives none. A board form may send one it generated (`connection_id`,
+  `asset_id`, or `id` in a type document); any UUID spelling is accepted
+  and stored in its canonical lower-case form. Giving the id of a deleted
+  row revives it (its stale columns are nulled). A tool that addresses one
+  connection, type or asset (and the `connection_id`, `asset_type_id`,
+  `parent_asset_id` and `parent` references) also takes the exact name of
+  a live one (connections: this gateway's first); the list filters take ids.
+- **Datapoints:** a short readable id, made from the name when the
+  datapoint is created and never changed afterwards; renaming changes
+  `name` only. The rule (`datapoint_id_from_name`): ä/ö/ü/ß are spelled out
+  (`ae`, `oe`, `ue`, `ss`), other accents dropped, a camelCase boundary
+  becomes `_`, the text is lower-cased, every run of other characters
+  becomes one `_`, it is cut to 48 characters, an empty result is
+  `datapoint`, and a taken id gets `_2`, `_3`, ... A new id always matches
+  `DATAPOINT_ID_PATTERN` (`^[a-z0-9_]{1,64}$`): `Glue temperature` ->
+  `glue_temperature`, `GlueTemp` -> `glue_temp`. A caller may give the id
+  explicitly when the datapoint is created. Existing ids of another shape
+  (a migrated datapoint keeps its old tag name) are accepted as they are.
+  An entry without an id whose name equals a live datapoint's name is that
+  datapoint (so a document written without ids does not re-create every
+  datapoint under a new id). Ids are unique within the type and its
+  ancestors, or within the asset's list (type, discovered and own rows).
+- **Asset names** are labels but unique among the project's live assets
+  (decision C7): readings, boards and alarms filter by `asset_name`. A
+  deleted asset's name can be reused; a name differing only in case is a
+  warning.
+- **Connection names** are unique among the live connections of one
+  gateway; the same name on another gateway is a warning.
+- **Type names** are unique among the project's live types, one line of at
+  most 100 characters (the assistant and the board pick types by name).
+
+### Tools and topics
+
+Default topics (`config_core.MODEL_TOPICS`); `topics=` may override or
+drop (`None`) any of them. Every mutating tool takes `dry_run` (validate
+everything, write nothing, return `would_write`) and `configured_by`.
+
+| Operation | Default topic | Parameters | Result |
+|---|---|---|---|
+| `list_connections` | `app_connections.list` | `all_gateways`, `include_deleted` | `connections` (with the `assets` on each) |
+| `get_connection` | `app_connections.get` | `connection_id` | `connection`, its `assets` with their status, `_meta` |
+| `create_connection` | `app_connections.create` | `fields`, `connection_id`?, `dry_run` | `connection_id`, `applied` |
+| `update_connection` | `app_connections.update` | `connection_id`, `changes`, `expected_tsp`, `dry_run` | `changed_fields`, `previous` |
+| `delete_connection` | `app_connections.delete` | `connection_id`, `expected_tsp`, `dry_run` | `previous` |
+| `list_types` | `app_asset_types.list` | `include_deleted` | `asset_types` (with `parent_name`, `datapoint_count`, `asset_count`) |
+| `get_type` | `app_asset_types.get` | `asset_type_id` | `yaml` (the document), `asset_type`, `parent`, `children`, `used_by`, `_meta` |
+| `put_type` | `app_asset_types.put` | `document`, `asset_type_id`?, `expected_tsp`, `dry_run` | `asset_type_id`, `created`, `type_changes`, `datapoints` {`added`, `changed`, `removed`, `unchanged`}, `generated_ids` |
+| `delete_type` | `app_asset_types.delete` | `asset_type_id`, `expected_tsp`, `dry_run` | `previous_yaml` |
+| `list_assets` | `app_asset_instances.list` | `connection_id`, `asset_type_id`, `include_deleted` | `assets` (with `connection_name`, `gateway_id`, `type_name`, `live_status`) |
+| `get_asset` | `app_asset_instances.get` | `asset_id` | `asset`, `connection`, `asset_type`, `own_datapoints`, `resolved_datapoints` (at most 500; `resolved_count`), `live_status`, `checks`, `_meta` |
+| `create_asset` | `app_asset_instances.create` | `fields`, `asset_id`?, `datapoints`, `defaults`, `dry_run` | `asset_id`, `applied`, `datapoints` |
+| `update_asset` | `app_asset_instances.update` | `asset_id`, `changes`, `expected_tsp`, `dry_run` | `changed_fields`, `previous` |
+| `set_asset_datapoints` | `app_asset_instances.set_datapoints` | `asset_id`, `datapoints`, `defaults`, `replace`, `dry_run` | `datapoints` {`added`, `changed`, `removed`, `unchanged`, `generated_ids`} |
+| `delete_asset` | `app_asset_instances.delete` | `asset_id`, `expected_tsp`, `dry_run` | `previous`, `previous_datapoints` |
+| `create_asset_with_connection` | `app_asset_instances.create_with_connection` | `connection` (fields), `asset` (fields), `datapoints`, `defaults`, `dry_run` | `connection_id`, `asset_id`, `datapoints`, `applied` {`connection`, `asset`} |
+
+The envelope, `expected_tsp`, `no_change`, `verified` / `superseded`,
+toasts and never-raise wrapping are those of the [response
+contract](#response-contract). Writes that change several rows return
+`verified` (every row read back), `rows_written`, and `superseded` /
+`unverified_rows` when some could not be confirmed. A failed append stops
+the call: `status: failed`, `code: write_failed`, with `written` and
+`not_written` (table and key of each row). Codes added by these tools:
+
+- `other_gateway` — the connection (or the asset's connection) belongs to
+  another gateway; call the tool with that gateway's `device_key`.
+- `in_use` — a delete that would leave rows pointing at nothing (below).
+- `cycle` — a parent that would make the type or asset its own ancestor.
+- `preset` — a change to a preset type.
+
+**Fields.** A connection: `name`, `collect_interval` (whole seconds >= 1),
+`enabled`, `demo_mode` and the app's columns; created with
+`collect_interval: 5`, `enabled: true`, `demo_mode: false` unless given. An
+asset: `name`, `asset_type_id`, `connection_id`, `parent_asset_id`,
+`address_params` (an object of text and number values, names of lower-case
+letters, digits and underscores), `description`, `enabled` (created
+`true`). Updates send only what changes, and write only the changed columns.
+
+**`configured_by`.** "agent" unless the call says `configured_by: "board"`
+(a board widget calling the tool). Only these two values are accepted; the
+gateway writes "migration" and "discovery" itself. Declare the parameter in
+the board's call only, never in the assistant's tool schema. Writes by the
+agent raise an info toast; a board caller gets the response instead.
+
+**`create_asset_with_connection`** is the common case "add this PLC as a
+machine": it validates the connection and the asset (and its datapoints)
+completely before it writes anything, then appends the connection, the
+asset and the asset's datapoint rows in that order. The asset's name
+defaults to the connection's; its `connection_id` is the new connection's.
+A rejection names the `part` (`connection` or `asset`) at fault.
+
+### Validation
+
+What can be checked without the device is checked before anything is
+written:
+
+- the connection exists, is live and on this gateway; the type exists and
+  is live; the parent exists and is live (or is foreign, see
+  `foreign_parents`) and makes no cycle;
+- **address parameters**: the asset's list as the gateway will merge it
+  (the type's rows, the asset's own rows over them) needs every `{name}`
+  placeholder in `address` and in the top-level text values of `protocol`
+  to be set in `address_params`; a placeholder must be `{name}` with
+  `[a-z0-9_]+`, `{{` and `}}` are literal braces, a single brace is an error
+  (collector_core's `resolver` rules). Checked when an asset is created,
+  when its type or `address_params` change, and when its datapoints
+  change. `put_type` warns about the assets of the type that lack a
+  parameter it now needs; `get_asset` reports them under `checks`;
+- new datapoint ids are well-formed and unique; every new datapoint has a
+  name (an id alone becomes the name on a type);
+- the app's hooks (next).
+
+### The validation hooks
+
+```python
+async def validate_connection(config, existing):   # sync also accepted
+    """(valid_config, problems): config is the full candidate connections
+    row (core and app columns, connection_id, gateway_id); existing is the
+    stored row or None on create."""
+
+async def validate_datapoint(datapoint, context):  # sync also accepted
+    """(valid_datapoint, problems) for one datapoint row a tool writes."""
+```
+
+Both follow the contract of `register_asset_tools`' validate: return the
+(normalized) value with no problems, or the problems as strings (all at
+once); raising rejects with the message; no valid value means no write.
+
+`validate_datapoint` gets the row being written: the core columns `name`,
+`unit`, `data_type`, `scale`, `semantic`, `values`, `description`,
+`demo_value`, `demo_variance`, `address`, and `protocol` (a dict of the
+protocol's keys), plus `change_detection` on an asset. `context`:
+
+| Key | Type datapoint | Asset datapoint |
+|---|---|---|
+| `level` | `"type"` | `"asset"` |
+| `datapoint_id` | the id | the id |
+| `driver` | `None` (a type names no protocol) | the connection's `driver`, or `None` without a connection |
+| `connection` | `None` | the connection row, or `None` |
+| `asset_type_id` | the type | the asset's type, or `None` |
+| `asset` | `None` | the asset row (candidate) |
+| `merged` | the row over its parent's datapoint | the row over the type's (or discovered) datapoint, as the gateway merges it |
+
+A type's addresses may hold `{name}` placeholders, so a check of an address
+shape has to tolerate them there (or check `merged` on the asset, after
+substituting). The problems come back prefixed with `datapoint <id>: `. A
+hook that returns a column that is not a datapoint column is reported as an
+app bug.
+
+### Asset types as YAML
+
+`get_type` returns a type as one document and `put_type` writes one. The
+document is the whole type: writing it replaces the type's datapoint list
+(a datapoint missing from the document gets `deleted: true`), and reading a
+type and writing the result back writes nothing. `document` may be YAML
+text, JSON text or an already parsed object.
+
+```yaml
+id: 6f1c2d4e-0b7a-4c55-9d0e-3a5b8f7e2c11   # left out on a new type: generated
+name: Carton packer P200                    # unique among live types
+description: Packs cartons, glue unit from 2021 on
+parent: 2b0f6e8a-91c4-4f3e-a2d7-5c8e1b9f4a60   # optional: the type it derives from
+defaults:                                   # written into each datapoint that does not set the key
+  word_order: little
+  slave_id: "{unit}"
+datapoints:
+  - id: state                               # left out on a new datapoint: made from the name
+    name: State
+    address: "DB{db}.DBW0"                  # {db} comes from each asset's address_params
+    data_type: INT
+    values: {0: stopped, 1: running, 2: idle, 3: fault, 4: glue heating up}
+  - id: carton_count
+    name: Carton count
+    address: "DB{db}.DBD2"
+    data_type: DINT
+    unit: pcs
+    semantic: counter.cartons
+    demo_value: 1200
+    demo_variance: 300
+  - name: Glue temperature                  # new: gets the id glue_temperature
+    address: "DB{db}.DBD6"
+    data_type: REAL
+    unit: degC
+    scale: 0.1
+    word_order: big                         # overrides the default for this datapoint
+```
+
+- **Top-level keys:** `id` (or `asset_type_id`), `name`, `description`,
+  `parent` (or `parent_type_id`; an id, or the exact name of a live type),
+  `defaults`, `datapoints` (required; `[]` for a type without datapoints,
+  so a document missing the list never deletes a type's datapoints). `preset` and `preset_version` appear on a
+  preset type when it is read. Any other key is refused; `driver` and
+  `protocol` with the reason that a type names no protocol (decision C6).
+- **A datapoint entry:** `id` (or `datapoint_id`), the core keys `name`,
+  `unit`, `data_type`, `scale`, `semantic`, `values`, `description`,
+  `demo_value`, `demo_variance`, `address` into their columns; **every
+  other key is a key of the protocol** and goes into the JSON column
+  `protocol` (decision D3). A nested `protocol:` mapping is accepted too
+  and is how a protocol key named like a core key is written. A protocol
+  key that looks like a misspelt core key (`units`) is written, with a
+  warning. `change_detection` belongs to an asset, not to a type.
+- **`defaults`:** core or protocol keys (not `id` or `name`) written into
+  each datapoint that does not set them itself, on save (decision D8). An
+  entry that sets a key to null sets it, and keeps the default out. When a
+  type is read, protocol keys that all datapoints share with one value are
+  given as `defaults`.
+- **Reading:** datapoints are sorted by id; empty columns are left out;
+  numbers and the `demo_value` text come back as numbers or booleans.
+- **Parents:** the parent must exist and be live; a parent that would make
+  a cycle is refused. A derived type's new datapoint gets an id that is not
+  used by an ancestor; an entry without an id named like an ancestor's
+  datapoint is that datapoint (an override). Resolving the chain is the
+  gateway's.
+- **Presets:** a type with `preset` set is shipped by the app. `put_type`
+  and `delete_type` refuse it (`code: preset`), and no tool writes a type
+  with `preset`. Users derive their own type from it (`parent: <its id>`).
+
+### An asset's own datapoints
+
+`create_asset` (and `create_asset_with_connection`) take `datapoints`, and
+`set_asset_datapoints` changes them later. `datapoints` is a list of
+entries in the format of a type document (with `change_detection` allowed),
+or a YAML text of such a list or of a `{defaults, datapoints}` mapping;
+`defaults` may also be passed as its own parameter.
+
+- An entry whose id (or name) is a datapoint of the asset's type, or one
+  the gateway discovered, is a **deviation**: only the columns it sets
+  differ, an empty column means "as the type says". Any other entry is a
+  datapoint **only this asset has** and needs a name.
+- `set_asset_datapoints` **merges** by default: an entry changes only the
+  columns it names (protocol keys one by one; a protocol key set to null is
+  removed), `{id: x, deleted: true}` removes the asset's own row (a
+  type's datapoint itself cannot be removed from one asset). With
+  `replace: true` the list is the asset's whole set of own rows: each
+  entry's row is written whole and own rows not listed are deleted.
+- There is no per-datapoint `enabled` (decision C3); pause the asset or the
+  connection instead.
+
+### Deleting
+
+- **A connection** with live assets on it is refused (`in_use`, the assets
+  named): delete them or move them (`update_asset connection_id`) first.
+- **A type** that live assets use, or that live types derive from, is
+  refused (`in_use`, both named). Otherwise the type and all its datapoint
+  rows get `deleted: true`; `previous_yaml` re-creates it through
+  `put_type`.
+- **An asset** with live parts (`parent_asset_id` pointing at it) is
+  refused. Otherwise the asset and all its own datapoint rows get
+  `deleted: true`; its readings stay, its name can be reused, and
+  `previous` / `previous_datapoints` re-create it through `create_asset`
+  with the same `asset_id`.
+- Deleting something already deleted is `no_change`.
+
+### Preset types: `write_preset_type`
+
+Who writes preset rows into a project is open until Phase 5 (decision
+C9/D13). Until then the seam is a function for the app's own code, not a
+tool:
+
+```python
+from config_core import write_preset_type
+
+result = await write_preset_type(
+    collector.ironflock, packml_document,      # YAML or dict, with its fixed id
+    preset="PackML", preset_version="3.0",
+    # validate_datapoint=..., dry_run=False, configured_by="preset", device_key=None,
+)
+```
+
+It writes the document like `put_type`, with `preset` and `preset_version`
+on the type row: the fixed `id` may be any text without spaces, the type's
+datapoint list is replaced (a newer version updates the same type, the same
+version again writes nothing), a user type with the same id is refused, and
+a name already in use is only a warning. Rows carry `configured_by:
+"preset"` unless told otherwise. It returns the `put_type` response and
+never raises.
+
+### YAML
+
+Reading and writing YAML needs PyYAML (`pip install
+"ironflock-config-core[yaml] @ git+..."`, or any PyYAML the app already has;
+collector apps do). Without it the type tools accept and return JSON, which
+is YAML too.
+
+### Moving an app from `register_asset_tools`
+
+1. Pin collector_core 4.0 and this version; the data-template has the
+   tables of the asset model (collector_core's `data-template.yml`).
+2. Register the new tools next to (later: instead of) the old ones:
+   `register_asset_model_tools(ironflock, connection_columns=..., ...)`.
+   The old `register_asset_tools` keeps working on `assets` for gateways
+   that have not migrated; drop it once the app no longer has the old
+   tables in its board and assistant.
+3. Split today's validate function: the connection part (driver, required
+   columns per driver, endpoint checks) becomes `validate_connection`; the
+   datapoint-spec part becomes `validate_datapoint`, which now gets one
+   datapoint at a time with its protocol keys in `protocol` and the driver
+   in `context` (None for a type).
+4. The `datapoint_spec` YAML has no successor column: it becomes a type
+   document (`put_type`) or an untyped asset's `datapoints`. Keys stay
+   (`unit`, not `units`); `word_order` / `byte_order` move from the
+   connection into the datapoints, once, through `defaults`.
+5. ai-template: new tool declarations on the `MODEL_TOPICS` topics, each
+   with a required integer `device_key`; ids are strings, `datapoints` an
+   array or YAML text, `document` YAML text. Do not declare
+   `configured_by`. Tell the assistant that names are labels, ids never
+   change, and a type is changed by reading it with `get_type` and writing
+   the edited document whole with `put_type`.
+6. Drift tests: the ai-template's topics are a subset of
+   `MODEL_TOPICS.values()`, the board's asset-name rule equals the
+   `name_pattern` passed, and the board's id rule for datapoints equals
+   `DATAPOINT_ID_PATTERN`.
+
 ## Form save feedback (`SubmitFeedback`)
 
 A board's `widget-form` publishes its row and closes: the user never hears
@@ -251,7 +648,8 @@ dict tells it how to recover). Envelope:
  "code":   when not ok: not_found | already_exists | invalid_name |
            protected_column | invalid_value | secret_rejected |
            limit_exceeded | validation_error | conflict | link_error |
-           write_failed | internal_error,
+           write_failed | internal_error
+           (asset-model tools also: other_gateway | in_use | cycle | preset),
  "problems": [...], "warnings": [...], "ignored": [...],
  "suggestions": [...], "hint": "..."}
 ```
@@ -748,9 +1146,10 @@ re-pin each consuming app.
 Semver is judged by the app- and agent-facing contract:
 
 - **MAJOR** — removing/renaming a response field or default topic, changing
-  the `register_asset_tools` / `register_config_tools` or validate-function
-  signature, tightening core-column validation so previously-valid writes
-  reject.
+  the `register_asset_tools` / `register_config_tools` /
+  `register_asset_model_tools` or validate/hook-function signature,
+  tightening core-column validation so previously-valid writes reject, a
+  change to the datapoint id rule.
 - **MINOR** — new optional response fields, parameters, tools or topics.
 - **PATCH** — hint/toast wording, suggestion quality, bug fixes.
 
