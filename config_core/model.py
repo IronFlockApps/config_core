@@ -82,13 +82,17 @@ from .store import (
 CONNECTION_CORE_COLUMNS = ("name", "collect_interval", "enabled", "demo_mode")
 CONNECTION_DEFAULTS = {"collect_interval": 5, "enabled": True, "demo_mode": False}
 ASSET_COLUMNS = (
-    "name", "asset_type_id", "parent_asset_id", "connection_id",
+    "name", "asset_type_id", "connection_id",
     "address_params", "description", "enabled",
 )
 ASSET_DEFAULTS = {"enabled": True}
-TYPE_COLUMNS = ("name", "description", "parent_type_id")
+TYPE_COLUMNS = ("name", "description")
 PRESET_COLUMNS = ("preset", "preset_version")
 ACTORS = ("agent", "board")
+# How a user starts from a preset type (or any type): a copy, not a type
+# derived from it. A tool that makes the copy is a later work package.
+COPY_HINT = ("Copy it: read it with get_type, leave out id, preset and preset_version, "
+             "give it a new name and write it with put_type.")
 ACTOR_LABELS = {"agent": "AI assistant", "board": "A board form"}
 
 RESOLVED_RETURN_CAP = 500      # resolved rows in a get_asset response
@@ -116,7 +120,7 @@ class ModelConfig:
     def __init__(self, connection_columns=(), validate_connection=None,
                  validate_datapoint=None, secret_columns=(),
                  name_pattern=ASSET_NAME_PATTERN, max_connections=200,
-                 max_assets=1000, max_types=500, foreign_parents=False):
+                 max_assets=1000, max_types=500):
         self.connection_columns = tuple(
             c for c in connection_columns
             if c not in CONNECTION_CORE_COLUMNS
@@ -130,7 +134,6 @@ class ModelConfig:
         self.max_connections = max_connections
         self.max_assets = max_assets
         self.max_types = max_types
-        self.foreign_parents = foreign_parents
         self.lock = asyncio.Lock()
 
     @property
@@ -429,49 +432,21 @@ def _on_this_gateway(store, connection):
 
 # ------------------------------------------------- the lists assets collect
 
-def _chain_ids(type_id, types_by_id, override=None):
-    """The ids of a type's chain, the type first: its parent, the parent's
-    parent, ... It stops at a type that does not exist or was deleted, and
-    at a cycle. ``override`` ({type_id: {"parent": id, "rows": {...}}})
-    stands for types as a call is about to write them."""
-    chain, seen = [], set()
-    current = str(type_id).strip() if not mr.empty(type_id) else None
-    while current and current not in seen:
-        seen.add(current)
-        if override and current in override:
-            chain.append(current)
-            current = override[current]["parent"]
-            continue
-        row = types_by_id.get(current)
-        if row is None or row.get("deleted"):
-            break
-        chain.append(current)
-        parent = row.get("parent_type_id")
-        current = str(parent).strip() if not mr.empty(parent) else None
-    return chain
-
-
-async def _chain_rows(snap, type_id, types_by_id, override=None):
-    """{datapoint_id: merged row} of the live datapoints of a type's chain,
-    root first, each later type merged over the earlier one the way the
-    resolver merges (collector_core's ``type_datapoints_of`` over the
-    chain). One read of asset_type_datapoints per type in the chain."""
-    merged = {}
-    for current in reversed(_chain_ids(type_id, types_by_id, override)):
-        if override and current in override:
-            rows = override[current]["rows"]
-        else:
-            rows = {str(r.get("datapoint_id")): r for r in
-                    _live(await snap.rows(TYPE_DATAPOINTS, asset_type_id=current))}
-        for datapoint_id, row in rows.items():
-            merged[datapoint_id] = mr.merge_datapoint(merged.get(datapoint_id), row)
-    return merged
+async def _type_datapoints(snap, type_row):
+    """{datapoint_id: row} of what an asset of the type collects from it:
+    the live datapoint rows of the type, in the merged form (the datapoint
+    columns). {} without a type or for a deleted one (the gateway cannot
+    resolve such an asset). One read of asset_type_datapoints."""
+    if type_row is None or type_row.get("deleted"):
+        return {}
+    rows = await snap.rows(TYPE_DATAPOINTS, asset_type_id=str(type_row.get("asset_type_id")))
+    return {str(r.get("datapoint_id")): mr.merge_datapoint(None, r) for r in _live(rows)}
 
 
 def _asset_list(type_dps, own_rows):
     """{datapoint_id: (datapoint, merged, inherited)} of what an asset
-    collects: the type chain's datapoints with the asset's own row merged
-    over them (inherited), then the datapoints only the asset has.
+    collects: the type's datapoints with the asset's own row merged over
+    them (inherited), then the datapoints only the asset has.
     Discovered datapoints are the device's own and are not checked."""
     found = {}
     for datapoint_id in set(type_dps) | set(own_rows):
@@ -942,8 +917,8 @@ async def _connection_change_check(cfg, snap, existing, row):
     """The app's columns of a connection change (its driver, its unit, ...)
     while assets are on it: check what those assets collect with the
     connection as it will be. Reads: asset_instances and asset_types once,
-    the datapoint rows of the assets' type chains and the assets' own rows
-    (one read per entity up to PER_ENTITY_READS, else one per table)."""
+    the datapoint rows of the assets' types and the assets' own rows (one
+    read per entity up to PER_ENTITY_READS, else one per table)."""
     if cfg.validate_datapoint is None:
         return []
     cid = str(existing.get("connection_id"))
@@ -952,17 +927,16 @@ async def _connection_change_check(cfg, snap, existing, row):
     if not assets:
         return []
     types_by_id = _index(await snap.rows(ASSET_TYPES), "asset_type_id")
-    chain_types = set()
-    for asset in assets:
-        chain_types |= set(_chain_ids(asset.get("asset_type_id"), types_by_id))
-    _, types_complete = await snap.rows_by(TYPE_DATAPOINTS, "asset_type_id", chain_types)
+    used_types = {str(a.get("asset_type_id")) for a in assets
+                  if str(a.get("asset_type_id")) in types_by_id}
+    _, types_complete = await snap.rows_by(TYPE_DATAPOINTS, "asset_type_id", used_types)
     own, own_complete = await snap.rows_by(ASSET_DATAPOINTS, "asset_id",
                                            [a.get("asset_id") for a in assets])
     before = strip_platform(existing)
     after = {**before, **strip_platform(row)}
     cases = []
     for asset in assets:
-        type_dps = await _chain_rows(snap, asset.get("asset_type_id"), types_by_id)
+        type_dps = await _type_datapoints(snap, types_by_id.get(str(asset.get("asset_type_id"))))
         own_live = {str(r.get("datapoint_id")): r
                     for r in _live(own.get(str(asset.get("asset_id")), []))}
         items = _asset_list(type_dps, own_live)
@@ -1123,34 +1097,11 @@ async def delete_connection(store, cfg, connection_id=None, expected_tsp=None,
 # Asset types
 # ==========================================================================
 
-def _type_chain_problem(type_id, parent_id, types_by_id):
-    """A cycle message when ``parent_id`` (or one of its ancestors) is
-    ``type_id`` itself, else None. Also returns warnings about a broken
-    chain further up."""
-    seen, chain, warnings = {type_id}, [], []
-    current = parent_id
-    while current:
-        if current in seen:
-            names = " -> ".join(chain + [current])
-            return f"parent {parent_id} would make a cycle: {names}", warnings
-        seen.add(current)
-        chain.append(current)
-        row = types_by_id.get(current)
-        if row is None or row.get("deleted"):
-            if current != parent_id:
-                warnings.append(f"the ancestor type {current} does not exist or was deleted")
-            break
-        current = (row.get("parent_type_id") or "").strip() or None
-    return None, warnings
-
-
 def _type_document(type_row, dp_rows):
     """A type and its live datapoint rows as a document (see README)."""
     document = {"id": type_row.get("asset_type_id"), "name": type_row.get("name")}
     if not mr.empty(type_row.get("description")):
         document["description"] = type_row.get("description")
-    if not mr.empty(type_row.get("parent_type_id")):
-        document["parent"] = type_row.get("parent_type_id")
     for column in PRESET_COLUMNS:
         if not mr.empty(type_row.get(column)):
             document[column] = type_row.get(column)
@@ -1170,7 +1121,6 @@ async def list_types(store, cfg, include_deleted=False):
     include_deleted = _bool_param(include_deleted, "include_deleted")
     snap = _Snapshot(store)
     types = await snap.rows(ASSET_TYPES)
-    by_id = _index(types, "asset_type_id")
     dps = _live(await snap.rows(TYPE_DATAPOINTS))
     assets = _live(await snap.rows(ASSETS))
     count, used = {}, {}
@@ -1185,16 +1135,12 @@ async def list_types(store, cfg, include_deleted=False):
             continue
         tid = str(row.get("asset_type_id"))
         entry = strip_platform(row)
-        parent = by_id.get(str(row.get("parent_type_id")))
-        if parent is not None:
-            entry["parent_name"] = parent.get("name")
         entry["datapoint_count"] = count.get(tid, 0)
         entry["asset_count"] = used.get(tid, 0)
         entries.append(entry)
     entries.sort(key=lambda e: (bool(e.get("deleted")), e.get("name") or ""))
     hint = ("Read a type as YAML with get_type; write one with put_type. Preset "
-            "types (preset set) are read-only - derive a type from them with "
-            "parent: <their id>." if entries else
+            "types (preset set) are read-only - copy one to change it." if entries else
             "No asset types yet - write one with put_type (dry_run first).")
     return _ok("ok", hint, count=len(entries), asset_types=entries)
 
@@ -1210,10 +1156,6 @@ async def get_type(store, cfg, asset_type_id=None):
                    found=True, deleted=True, asset_type=strip_platform(row))
     dps = await snap.rows(TYPE_DATAPOINTS, asset_type_id=tid)
     document = _type_document(row, dps)
-    by_id = _index(types, "asset_type_id")
-    parent = by_id.get(str(row.get("parent_type_id")))
-    children = sorted(t.get("name") or t.get("asset_type_id") for t in _live(types)
-                      if str(t.get("parent_type_id")) == tid)
     used_by = sorted(
         ({"asset_id": a.get("asset_id"), "name": a.get("name")}
          for a in _live(await snap.rows(ASSETS)) if str(a.get("asset_type_id")) == tid),
@@ -1222,14 +1164,11 @@ async def get_type(store, cfg, asset_type_id=None):
             f"with expected_tsp={row.get('tsp')!r}: datapoints left out are "
             "deleted, a datapoint keeps its id when you rename it.")
     if not mr.empty(row.get("preset")):
-        hint = ("This is a preset type and cannot be changed. Derive your own: "
-                f"put_type with parent: {tid} and only what differs.")
+        hint = "This is a preset type and cannot be changed. " + COPY_HINT
     return _ok("ok", hint, found=True, asset_type=strip_platform(row),
                yaml=mr.dump_document(document),
                datapoint_count=len(document["datapoints"]),
-               parent=({"asset_type_id": parent.get("asset_type_id"),
-                        "name": parent.get("name")} if parent else None),
-               children=children, used_by=used_by, _meta=_meta(row))
+               used_by=used_by, _meta=_meta(row))
 
 
 async def _plan_type(store, cfg, snap, document, asset_type_id, actor, preset=None):
@@ -1244,10 +1183,9 @@ async def _plan_type(store, cfg, snap, document, asset_type_id, actor, preset=No
     if problems:
         _reject("invalid_value", problems,
                 f"Top-level keys: {', '.join(_DOCUMENT_KEYS)}.")
-    for a, b in (("id", "asset_type_id"), ("parent", "parent_type_id")):
-        if parsed.get(a) not in (None, "") and parsed.get(b) not in (None, "") \
-                and str(parsed[a]) != str(parsed[b]):
-            _reject("invalid_value", [f"{a} and {b} disagree"], f"Give {a} once.")
+    if parsed.get("id") not in (None, "") and parsed.get("asset_type_id") not in (None, "") \
+            and str(parsed["id"]) != str(parsed["asset_type_id"]):
+        _reject("invalid_value", ["id and asset_type_id disagree"], "Give id once.")
     doc_id = parsed.get("id") or parsed.get("asset_type_id")
     if asset_type_id not in (None, "") and doc_id not in (None, "") \
             and str(asset_type_id).strip().lower() != str(doc_id).strip().lower():
@@ -1280,12 +1218,11 @@ async def _plan_type(store, cfg, snap, document, asset_type_id, actor, preset=No
             _reject("preset",
                     [f"type {live_existing.get('name')!r} is part of the preset "
                      f"{live_existing.get('preset')!r} and cannot be changed"],
-                    f"Derive your own type: put_type with parent: {tid} and only "
-                    "the datapoints that differ.")
+                    COPY_HINT)
         if not mr.empty(doc_preset) or not mr.empty(parsed.get("preset_version")):
             _reject("preset", ["preset types are shipped by the app, not written here"],
-                    "Leave preset and preset_version out, or derive from the preset "
-                    "type with parent: <its id>.")
+                    "Leave preset and preset_version out (a copy of a preset type is "
+                    "a type of your own).")
     else:
         if live_existing is not None and mr.empty(live_existing.get("preset")):
             _reject("preset", [f"type {tid} exists and is not a preset type"],
@@ -1303,26 +1240,6 @@ async def _plan_type(store, cfg, snap, document, asset_type_id, actor, preset=No
         warnings.append(f"a type named {name!r} already exists")
     warnings += _similar_names(name, types, "type", "asset_type_id", tid)
 
-    parent_id = parsed.get("parent") or parsed.get("parent_type_id")
-    parent_id = str(parent_id).strip() if parent_id not in (None, "") else None
-    if parent_id is not None:
-        parent = types_by_id.get(parent_id) or types_by_id.get(parent_id.lower())
-        if parent is None:
-            named = [t for t in _live(types) if (t.get("name") or "").strip() == parent_id]
-            parent = named[0] if len(named) == 1 else None
-        if parent is None or parent.get("deleted"):
-            _reject("not_found",
-                    [f"parent type {parent_id!r} "
-                     + ("was deleted" if parent is not None else "does not exist")],
-                    "Name an existing type as parent (list_types), or leave parent out.")
-        parent_id = parent.get("asset_type_id")
-        if parent_id == tid:
-            _reject("cycle", ["a type cannot be its own parent"], "Choose another parent.")
-        cycle, chain_warnings = _type_chain_problem(tid, parent_id, types_by_id)
-        if cycle:
-            _reject("cycle", [cycle], "Choose a parent that does not derive from this type.")
-        warnings += chain_warnings
-
     description = parsed.get("description")
     if description is not None and not isinstance(description, str):
         description = str(description)
@@ -1339,7 +1256,7 @@ async def _plan_type(store, cfg, snap, document, asset_type_id, actor, preset=No
         _reject("invalid_value", ["datapoints must be a list"], "See get_type for the format.")
     if len(raw_points) > MAX_DATAPOINTS:
         _reject("limit_exceeded", [f"{len(raw_points)} datapoints (limit {MAX_DATAPOINTS})"],
-                "Split the type: derive a second type for the rest.")
+                "Split the type into two types.")
     defaults, problems = mr.parse_defaults(parsed.get("defaults"), level="type")
     if problems:
         _reject("invalid_value", problems, "Fix the defaults block.")
@@ -1347,37 +1264,29 @@ async def _plan_type(store, cfg, snap, document, asset_type_id, actor, preset=No
     stored = await snap.rows(TYPE_DATAPOINTS, asset_type_id=tid) if existing is not None else []
     stored_by_id = _index(stored, "datapoint_id")
     live_stored = {k: r for k, r in stored_by_id.items() if not r.get("deleted")}
-    # The ancestors' datapoints, merged down the chain the parent written
-    # now starts (the cycle check above keeps this type out of it).
-    ancestor_dps = await _chain_rows(snap, parent_id, types_by_id) if parent_id else {}
 
     parsed_entries, problems = parse_entries(raw_points, "type", defaults)
     if problems:
         _reject("invalid_value", problems, "Fix every listed datapoint and retry.")
-    # Ids: explicit, else the live datapoint of this type or an ancestor
-    # with exactly this name, else a new id from the name.
+    # Ids: explicit, else the live datapoint of this type with exactly this
+    # name, else a new id from the name.
     assigned, generated_ids, problems = assign_datapoint_ids(
-        parsed_entries, "type", pools=[live_stored, ancestor_dps],
-        accepted=set(stored_by_id), named_elsewhere=set(ancestor_dps))
+        parsed_entries, "type", pools=[live_stored], accepted=set(stored_by_id))
     if problems:
         _reject("invalid_value", problems, "Fix every listed datapoint and retry.")
     desired = {dp_id: mr.full_row(result["columns"], "type") for dp_id, result in assigned}
 
     # The app's per-datapoint validation (a type has no connection), for
-    # the rows this call writes: a row that stays as stored (under the same
-    # parent) is not judged again, so an old row the app's rules have
-    # since tightened on does not block the rest of the type.
-    old_parent = (live_existing or {}).get("parent_type_id")
-    same_parent = live_existing is not None and \
-        (str(old_parent).strip() if not mr.empty(old_parent) else None) == parent_id
+    # the rows this call writes: a row that stays as stored is not judged
+    # again, so an old row the app's rules have since tightened on does not
+    # block the rest of the type.
     items = []
     for dp_id, row in desired.items():
         current = live_stored.get(dp_id)
-        if same_parent and current is not None and \
+        if live_existing is not None and current is not None and \
                 not mr.row_diff(row, current, mr.row_columns("type")):
             continue
-        context = datapoint_context("type", dp_id,
-                                    mr.merge_datapoint(ancestor_dps.get(dp_id), row),
+        context = datapoint_context("type", dp_id, mr.merge_datapoint(None, row),
                                     asset_type_id=tid)
         items.append((dp_id, row, context))
     checked, problems, hook_warnings = await check_rows_async(
@@ -1389,8 +1298,7 @@ async def _plan_type(store, cfg, snap, document, asset_type_id, actor, preset=No
     warnings += hook_warnings
 
     # The rows.
-    type_row = {"asset_type_id": tid, "name": name,
-                "description": description, "parent_type_id": parent_id}
+    type_row = {"asset_type_id": tid, "name": name, "description": description}
     if preset is not None:
         type_row["preset"], type_row["preset_version"] = preset
     type_row = _stamp(type_row, actor)
@@ -1429,9 +1337,9 @@ async def _plan_type(store, cfg, snap, document, asset_type_id, actor, preset=No
         warnings.append(f"type {tid} was deleted before - writing it revives the id")
     if removed:
         warnings += await _users_of_removed(snap, tid, removed)
-    warnings += await _type_param_warnings(snap, tid, desired, ancestor_dps)
-    if not same_parent or any(table == TYPE_DATAPOINTS for table, _ in writes):
-        warnings += await _type_change_check(cfg, snap, tid, types, parent_id, desired,
+    warnings += await _type_param_warnings(snap, tid, desired)
+    if any(table == TYPE_DATAPOINTS for table, _ in writes):
+        warnings += await _type_change_check(cfg, snap, tid, live_stored, desired,
                                              live_existing)
     return {
         "id": tid, "created": live_existing is None, "existing": live_existing,
@@ -1446,32 +1354,19 @@ async def _plan_type(store, cfg, snap, document, asset_type_id, actor, preset=No
 _datapoint_from_hook = row_from_hook
 
 
-async def _type_change_check(cfg, snap, tid, types, parent_id, desired, live_existing):
-    """A type changes while assets use it, or a type derived from it: check
-    the datapoints whose merged row the change alters, on every live asset
-    of those types that has a connection, with its own rows over them, its
-    address parameters and its connection's driver. Reads: asset_instances
-    and connections once, the datapoint rows of the derived types and the
-    assets' own rows (one read per entity up to PER_ENTITY_READS, else one
-    per table). See _judge_lists for what is refused."""
+async def _type_change_check(cfg, snap, tid, live_stored, desired, live_existing):
+    """A type changes while assets use it: check the datapoints whose row
+    the change alters, on every live asset of the type that has a live
+    connection, with its own rows over them, its address parameters and its
+    connection's driver. Reads: asset_instances and connections once, the
+    assets' own rows (one read per asset up to PER_ENTITY_READS, else one
+    read of the whole table). See _judge_lists for what is refused."""
     if cfg.validate_datapoint is None:
         return []
-    types_by_id = _index(types, "asset_type_id")
-    children = {}
-    for row in _live(types):
-        parent = row.get("parent_type_id")
-        if not mr.empty(parent):
-            children.setdefault(str(parent).strip(), []).append(str(row.get("asset_type_id")))
-    affected, queue = {tid}, [tid]
-    while queue:
-        for child in children.get(queue.pop(), []):
-            if child not in affected:
-                affected.add(child)
-                queue.append(child)
     connections = None
     users = []
     for asset in _live(await snap.rows(ASSETS)):
-        if str(asset.get("asset_type_id")) not in affected or mr.empty(asset.get("connection_id")):
+        if str(asset.get("asset_type_id")) != tid or mr.empty(asset.get("connection_id")):
             continue
         if connections is None:
             connections = _index(await snap.rows(CONNECTIONS), "connection_id")
@@ -1480,39 +1375,27 @@ async def _type_change_check(cfg, snap, tid, types, parent_id, desired, live_exi
             users.append((asset, connection))
     if not users:
         return []
-    _, types_complete = await snap.rows_by(TYPE_DATAPOINTS, "asset_type_id", affected - {tid})
-    override = {tid: {"parent": parent_id, "rows": desired}}
-    used_types = {str(asset.get("asset_type_id")) for asset, _ in users}
-    after, before, changed = {}, {}, {}
-    for type_id in used_types:
-        after[type_id] = await _chain_rows(snap, type_id, types_by_id, override)
-        # A type that was not live has no list its assets collect now.
-        before[type_id] = (await _chain_rows(snap, type_id, types_by_id)
-                           if live_existing is not None else {})
-        changed[type_id] = {
-            dp_id for dp_id, row in after[type_id].items()
-            if dp_id not in before[type_id]
-            or mr.row_diff(row, before[type_id][dp_id], mr.DATAPOINT_COLUMNS)}
-    users = [(a, c) for a, c in users if changed[str(a.get("asset_type_id"))]]
-    if not users:
+    after = {dp_id: mr.merge_datapoint(None, row) for dp_id, row in desired.items()}
+    # A type that was not live has no list its assets collect now.
+    before = ({dp_id: mr.merge_datapoint(None, row) for dp_id, row in live_stored.items()}
+              if live_existing is not None else {})
+    changed = {dp_id for dp_id, row in after.items()
+               if dp_id not in before or mr.row_diff(row, before[dp_id], mr.DATAPOINT_COLUMNS)}
+    if not changed:
         return []
     own, own_complete = await snap.rows_by(ASSET_DATAPOINTS, "asset_id",
                                            [a.get("asset_id") for a, _ in users])
     cases = []
     for asset, connection in users:
-        type_id = str(asset.get("asset_type_id"))
         own_live = {str(r.get("datapoint_id")): r
                     for r in _live(own.get(str(asset.get("asset_id")), []))}
-        items_after = _asset_list(after[type_id], own_live)
-        items_before = _asset_list(before[type_id], own_live)
-        only = changed[type_id]
+        items_after = _asset_list(after, own_live)
         plain, plain_connection = strip_platform(asset), strip_platform(connection)
         cases.append(_list_case(
-            plain, plain_connection, {k: v for k, v in items_after.items() if k in only},
-            plain, plain_connection, items_before))
+            plain, plain_connection, {k: v for k, v in items_after.items() if k in changed},
+            plain, plain_connection, _asset_list(before, own_live)))
     new, old, truncated = await _judge_lists(cfg, cases)
-    return _list_verdict(new, old, truncated, certain=types_complete and own_complete,
-                         what="the type change")
+    return _list_verdict(new, old, truncated, certain=own_complete, what="the type change")
 
 
 async def _users_of_removed(snap, tid, removed):
@@ -1523,13 +1406,12 @@ async def _users_of_removed(snap, tid, removed):
             f"the {len(users)} asset(s) of the type stop collecting them, readings stay"]
 
 
-async def _type_param_warnings(snap, tid, desired, ancestor_dps, cap=25):
+async def _type_param_warnings(snap, tid, desired, cap=25):
     """Address parameters the type's addresses need that its assets do not
     set. Approximate: an asset's own row may replace the address."""
     needed = {}
-    for dp_id, row in {**ancestor_dps, **desired}.items():
-        merged = mr.merge_datapoint(ancestor_dps.get(dp_id), row)
-        names, _ = mr.datapoint_placeholders(dp_id, merged)
+    for dp_id, row in desired.items():
+        names, _ = mr.datapoint_placeholders(dp_id, row)
         for name in names:
             needed.setdefault(name, set()).add(dp_id)
     if not needed:
@@ -1607,20 +1489,13 @@ async def delete_type(store, cfg, asset_type_id=None, expected_tsp=None,
                            f"{existing.get('preset')!r} and cannot be deleted"],
                 "Preset types stay; simply do not use it.")
     _check_expected(expected_tsp, existing, "get_type")
-    children = [t for t in _live(types) if str(t.get("parent_type_id")) == tid]
     users = [a for a in _live(await snap.rows(ASSETS)) if str(a.get("asset_type_id")) == tid]
-    problems = []
     if users:
-        problems.append(f"{len(users)} asset(s) use the type: "
-                        + ", ".join(sorted(a.get("name") or a.get("asset_id") for a in users)))
-    if children:
-        problems.append(f"{len(children)} type(s) derive from it: "
-                        + ", ".join(sorted(t.get("name") or t.get("asset_type_id")
-                                           for t in children)))
-    if problems:
-        _reject("in_use", problems,
-                "Give those assets another type (update_asset asset_type_id) and "
-                "re-parent or delete the derived types first.")
+        _reject("in_use",
+                [f"{len(users)} asset(s) use the type: "
+                 + ", ".join(sorted(a.get("name") or a.get("asset_id") for a in users))],
+                "Give those assets another type (update_asset asset_type_id) or delete "
+                "them first.")
     dps = _live(await snap.rows(TYPE_DATAPOINTS, asset_type_id=tid))
     writes = [(ASSET_TYPES, _stamp({"asset_type_id": tid}, actor, deleted=True))]
     writes += [(TYPE_DATAPOINTS, _stamp({"asset_type_id": tid,
@@ -1645,23 +1520,19 @@ async def delete_type(store, cfg, asset_type_id=None, expected_tsp=None,
 # Assets
 # ==========================================================================
 
-def _asset_cycle(asset_id, parent_id, assets_by_id):
-    seen, chain = {asset_id}, []
-    current = parent_id
-    while current:
-        if current in seen:
-            return f"parent {parent_id} would make a cycle: {' -> '.join(chain + [current])}"
-        seen.add(current)
-        chain.append(current)
-        row = assets_by_id.get(current)
-        if row is None or row.get("deleted"):
-            break
-        current = (row.get("parent_asset_id") or "").strip() or None
-    return None
+def _no_tree(fields):
+    """Assets do not contain other assets: a caller that still sends the
+    column of the dropped asset tree is told so instead of being ignored."""
+    if "parent_asset_id" in fields:
+        _reject("invalid_value",
+                ["parent_asset_id: assets do not contain other assets - an asset is "
+                 "one machine or device on one connection"],
+                "Leave parent_asset_id out. Plant and machine structure is not kept "
+                "by this app.")
 
 
 async def _resolve_refs(store, cfg, snap, candidate, asset_id, pending_connection=None,
-                        check=("connection_id", "asset_type_id", "parent_asset_id")):
+                        check=("connection_id", "asset_type_id")):
     """Validate the references of an asset candidate; returns (connection,
     type_row, warnings) and rewrites names given instead of ids."""
     warnings = []
@@ -1713,37 +1584,6 @@ async def _resolve_refs(store, cfg, snap, candidate, asset_id, pending_connectio
         type_row = found
     else:
         candidate["asset_type_id"] = None
-    parent = candidate.get("parent_asset_id")
-    if not mr.empty(parent) and "parent_asset_id" in check:
-        assets = await snap.rows(ASSETS)
-        by_id = _index(assets, "asset_id")
-        found = by_id.get(str(parent).strip()) or by_id.get(str(parent).strip().lower())
-        if found is None:
-            named = [a for a in _live(assets) if (a.get("name") or "").strip() == str(parent).strip()]
-            found = named[0] if len(named) == 1 else None
-        if found is not None and found.get("deleted"):
-            _reject("not_found", [f"parent asset {parent!r} was deleted"],
-                    "Name a live asset as parent, or leave parent_asset_id out.")
-        if found is None:
-            canonical, problem = mr.canonical_uuid(str(parent))
-            if not cfg.foreign_parents or problem:
-                _reject("not_found", [f"parent asset {parent!r} does not exist"],
-                        "Name an existing asset as parent (list_assets), or leave "
-                        "parent_asset_id out.")
-            warnings.append(f"parent asset {canonical} is not an asset of this app - "
-                            "assumed to be another collector's")
-            candidate["parent_asset_id"] = canonical
-        else:
-            candidate["parent_asset_id"] = found.get("asset_id")
-            if found.get("asset_id") == asset_id:
-                _reject("cycle", ["an asset cannot be its own parent"],
-                        "Choose another parent.")
-            cycle = _asset_cycle(asset_id, found.get("asset_id"), by_id)
-            if cycle:
-                _reject("cycle", [cycle],
-                        "Choose a parent that is not part of this asset.")
-    elif mr.empty(parent):
-        candidate["parent_asset_id"] = None
     return connection, type_row, warnings
 
 
@@ -1762,7 +1602,7 @@ def _coerce_asset(clean):
     if "description" in clean and clean["description"] is not None \
             and not isinstance(clean["description"], str):
         clean["description"] = str(clean["description"])
-    for column in ("asset_type_id", "parent_asset_id", "connection_id"):
+    for column in ("asset_type_id", "connection_id"):
         value = clean.get(column)
         if value is not None and not isinstance(value, str):
             problems.append(f"{column}: must be an id (text)")
@@ -1782,14 +1622,9 @@ async def _asset_name_check(cfg, snap, name, own_id):
 
 
 async def _type_rows(snap, type_row):
-    """{datapoint_id: merged row} of what an asset of the type collects from
-    it: the live datapoints of the type's chain (its parent's, the parent's
-    parent's, ...), merged root first as the gateway merges them. One read
-    of asset_type_datapoints per type in the chain."""
-    if type_row is None or type_row.get("deleted"):
-        return {}
-    types_by_id = _index(await snap.rows(ASSET_TYPES), "asset_type_id")
-    return await _chain_rows(snap, str(type_row.get("asset_type_id")), types_by_id)
+    """{datapoint_id: row} of what an asset of the type collects from it (see
+    _type_datapoints). One read of asset_type_datapoints."""
+    return await _type_datapoints(snap, type_row)
 
 
 def _parse_datapoint_list(datapoints, defaults):
@@ -1970,6 +1805,7 @@ async def _plan_asset_create(store, cfg, snap, fields, asset_id, datapoints, def
     if existing is not None and not existing.get("deleted"):
         _reject("already_exists", [f"asset {aid} already exists"],
                 "Use update_asset to change it.", asset=strip_platform(existing))
+    _no_tree(fields)
     clean, ignored = _partition(fields, "asset_id", aid, ASSET_COLUMNS)
     name = _check_entity_name(cfg, clean.get("name"), "asset",
                               keep=(existing or {}).get("name"))
@@ -2120,7 +1956,7 @@ async def get_asset(store, cfg, asset_id=None):
                          "collect_interval", "deleted", *cfg.connection_columns)}
                        if connection is not None else None),
         "asset_type": ({k: type_row.get(k) for k in
-                        ("asset_type_id", "name", "parent_type_id", "preset",
+                        ("asset_type_id", "name", "preset",
                          "preset_version", "deleted")}
                        if type_row is not None else None),
         "own_datapoints": [mr.row_to_entry(r, "asset") for r in own_live],
@@ -2187,11 +2023,11 @@ async def create_asset(store, cfg, fields=None, asset_id=None, datapoints=None,
 async def _asset_change_check(cfg, snap, existing, row, connection, type_row, connections,
                               changed):
     """An asset gets another type, another connection or other address
-    parameters: its list as the gateway will collect it (type chain, own
-    rows over it, parameters filled, the connection's driver) must resolve
-    and pass the app's hook. What failed before as well is a warning.
-    Reads: the asset's own rows once, one per type in the old and the new
-    type chain."""
+    parameters: its list as the gateway will collect it (the type's rows,
+    its own rows over them, parameters filled, the connection's driver)
+    must resolve and pass the app's hook. What failed before as well is a
+    warning. Reads: the asset's own rows, and the datapoint rows of the old
+    and of the new type (one read each)."""
     aid = str(existing.get("asset_id"))
     own_live = {str(r.get("datapoint_id")): r
                 for r in _live(await snap.rows(ASSET_DATAPOINTS, asset_id=aid))}
@@ -2234,6 +2070,7 @@ async def update_asset(store, cfg, asset_id=None, changes=None, expected_tsp=Non
     _require_local(store, connections.get(str(existing.get("connection_id"))),
                    f"asset {existing.get('name')!r}")
     _check_expected(expected_tsp, existing, "get_asset")
+    _no_tree(changes)
     clean, ignored = _partition(changes, "asset_id", aid, ASSET_COLUMNS)
     if not clean:
         return _finish(_ok("no_change", "Every field you sent was a protected echo - "
@@ -2254,8 +2091,7 @@ async def update_asset(store, cfg, asset_id=None, changes=None, expected_tsp=Non
                               ignored=ignored))
     candidate = {c: existing.get(c) for c in ASSET_COLUMNS}
     candidate.update(clean)
-    check = tuple(c for c in ("connection_id", "asset_type_id", "parent_asset_id")
-                  if c in clean)
+    check = tuple(c for c in ("connection_id", "asset_type_id") if c in clean)
     connection, type_row, ref_warnings = await _resolve_refs(
         store, cfg, snap, candidate, aid, check=check)
     warnings += ref_warnings
@@ -2369,12 +2205,6 @@ async def delete_asset(store, cfg, asset_id=None, expected_tsp=None, dry_run=Fal
         str(existing.get("connection_id")))
     _require_local(store, connection, f"asset {existing.get('name')!r}")
     _check_expected(expected_tsp, existing, "get_asset")
-    children = [a for a in _live(assets) if str(a.get("parent_asset_id")) == aid]
-    if children:
-        _reject("in_use", [f"{len(children)} asset(s) are part of it: "
-                           + ", ".join(sorted(a.get("name") or a.get("asset_id")
-                                              for a in children))],
-                "Delete those parts or give them another parent first.")
     own = _live(await snap.rows(ASSET_DATAPOINTS, asset_id=aid))
     writes = [(ASSETS, _stamp({"asset_id": aid}, actor, deleted=True))]
     writes += [(ASSET_DATAPOINTS, _stamp({"asset_id": aid,

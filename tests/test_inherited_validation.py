@@ -193,23 +193,22 @@ async def test_what_was_broken_before_never_blocks_a_type_change():
     assert response["problems"][0].startswith("datapoint speed on asset 'Meter 1'")
 
 
-async def test_a_parent_types_change_reaches_the_assets_of_derived_types():
-    fake, _, _, h = make(validate_datapoint=driver_hook())
-    base = await new_type(h, "name: Base\ndatapoints: [{name: State, address: 'DB1.DBW0'}]")
-    child = await new_type(h, f"name: Child\nparent: {base}\n"
-                              "datapoints: [{name: Count, address: 'DB1.DBW2'}]")
+async def test_a_type_change_reaches_only_the_assets_of_that_type():
+    calls = []
+    fake, _, _, h = make(validate_datapoint=driver_hook(calls))
+    press = await new_type(h, "name: Press\ndatapoints: [{name: State, address: 'DB1.DBW0'}]")
+    other = await new_type(h, "name: Other\ndatapoints: [{name: State, address: 'DB1.DBW0'}]")
     s7 = seed_connection(fake)
-    aid = check(await h["create_asset"](fields={
-        "name": "Press 1", "connection_id": s7, "asset_type_id": child}))["asset_id"]
+    for name, tid in (("Press 1", press), ("Other 1", other)):
+        assert check(await h["create_asset"](fields={
+            "name": name, "connection_id": s7, "asset_type_id": tid}))["ok"]
+    calls.clear()
     response = check(await h["put_type"](
-        document="name: Base\ndatapoints: [{id: state, name: State, address: 'coil:1'}]",
-        asset_type_id=base))
+        document="name: Press\ndatapoints: [{id: state, name: State, address: 'coil:1'}]",
+        asset_type_id=press))
     assert response["code"] == "validation_error"
-    assert response["failing_assets"][0]["asset_id"] == aid
-    assert "datapoint state on asset 'Press 1'" in response["problems"][0]
-    # the derived type's assets collect the parent's datapoints too
-    got = check(await h["get_asset"](asset_id=aid))
-    assert "checks" not in got
+    assert [a["name"] for a in response["failing_assets"]] == ["Press 1"]
+    assert {c["asset"]["name"] for c in calls if c["inherited"]} == {"Press 1"}
 
 
 async def test_removing_an_own_row_that_covered_the_type_is_judged():

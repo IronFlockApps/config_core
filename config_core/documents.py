@@ -10,9 +10,9 @@ what the tools accept for a type or an asset that has nothing stored yet.
 
 What a store adds, and this module cannot know: the datapoints a type or an
 asset has already (a document without ids matches them by name, and their
-ids are kept in any shape -- pass them as ``known_ids``), the type's parent
-chain, whether a name or id is taken by another type, and the address
-parameters of the assets that use a type.
+ids are kept in any shape -- pass them as ``known_ids``), whether a name or
+id is taken by another type, and the address parameters of the assets that
+use a type.
 """
 
 import difflib
@@ -23,9 +23,15 @@ from .handlers import _run_hook, _run_hook_sync
 
 # What a type document may say at its top level.
 TYPE_DOCUMENT_KEYS = (
-    "id", "asset_type_id", "name", "description", "parent", "parent_type_id",
+    "id", "asset_type_id", "name", "description",
     "defaults", "datapoints", "preset", "preset_version",
 )
+# Keys of a type hierarchy, which the asset model does not have: refused
+# with the way to go instead.
+_HIERARCHY_KEYS = ("parent", "parent_type_id")
+NO_DERIVED_TYPES = ("asset types do not derive from each other - to start from a "
+                    "type, copy it: read it with get_type, leave out id, give it a "
+                    "new name and write it with put_type")
 # What an asset's datapoint list may say when it is a mapping.
 LIST_DOCUMENT_KEYS = ("defaults", "datapoints")
 LEVELS = ("type", "asset")
@@ -48,7 +54,7 @@ class DatapointDocument:
     - ``warnings``: what the tools would write with a warning.
     - ``generated_ids``: ``{name: id}`` of the ids made from names.
     - ``header``: the top-level keys of a type document as given (``id``,
-      ``name``, ``description``, ``parent``); ``{}`` for an asset list.
+      ``name``, ``description``); ``{}`` for an asset list.
     - ``defaults``: the parsed ``defaults`` block.
     - ``sources``: ``{datapoint_id: the entry as written}``, for checks an
       app makes on the raw text (an unquoted YAML number, say).
@@ -81,7 +87,9 @@ def document_key_problems(parsed, kind):
     noun = "a type document" if kind == "type" else "a datapoint list"
     problems = []
     for key in sorted(k for k in parsed if k not in allowed):
-        if key in ("driver", "protocol"):
+        if kind == "type" and key in _HIERARCHY_KEYS:
+            problems.append(f"{key}: {NO_DERIVED_TYPES}")
+        elif key in ("driver", "protocol"):
             problems.append(f"{key}: {'a type' if kind == 'type' else 'a datapoint list'} "
                             "names no protocol - the connection decides the driver")
         else:
@@ -135,18 +143,18 @@ def read_document(document, level=None, defaults=None):
                 "datapoints left out are deleted (write [] for a type without any)"
                 if kind == "type" else "datapoints is required (a list of entries)")
         if kind == "type":
-            for a, b in (("id", "asset_type_id"), ("parent", "parent_type_id")):
-                if parsed.get(a) not in (None, "") and parsed.get(b) not in (None, "") \
-                        and str(parsed[a]) != str(parsed[b]):
-                    problems.append(f"{a} and {b} disagree")
+            if parsed.get("id") not in (None, "") and \
+                    parsed.get("asset_type_id") not in (None, "") and \
+                    str(parsed["id"]) != str(parsed["asset_type_id"]):
+                problems.append("id and asset_type_id disagree")
             name, name_problem = type_name_problem(parsed.get("name"))
             if name_problem:
                 problems.append(name_problem)
             header = {"name": name}
-            for key, alias in (("id", "asset_type_id"), ("parent", "parent_type_id")):
-                value = parsed.get(key) if parsed.get(key) not in (None, "") else parsed.get(alias)
-                if value not in (None, ""):
-                    header[key] = value
+            value = parsed.get("id") if parsed.get("id") not in (None, "") \
+                else parsed.get("asset_type_id")
+            if value not in (None, ""):
+                header["id"] = value
             if parsed.get("description") is not None:
                 description = parsed["description"]
                 header["description"] = description if isinstance(description, str) \
@@ -216,13 +224,13 @@ def assign_datapoint_ids(parsed, level, pools=(), accepted=(), named_elsewhere=(
 
     - ``pools``: ``{datapoint_id: row}`` mappings of the datapoints that
       exist, in the order an entry without an id is matched by its exact
-      name (a type: its own rows, then its ancestors'; an asset: its own
-      rows, its type's, the discovered ones). Their ids are taken.
+      name (a type: its own rows; an asset: its own rows, its type's, the
+      discovered ones). Their ids are taken.
     - ``accepted``: ids accepted as they are although they do not match
       ``DATAPOINT_ID_PATTERN`` (the pools' ids, and stored rows that were
       deleted), e.g. a migrated datapoint's old tag name.
-    - ``named_elsewhere``: ids whose name comes from another row (an
-      ancestor's, the type's), so the entry may leave the name out.
+    - ``named_elsewhere``: ids whose name comes from another row (the
+      type's, on an asset), so the entry may leave the name out.
 
     The rules: an entry without an id that names exactly one datapoint of a
     pool is that datapoint; otherwise its id is made from the name
@@ -292,7 +300,7 @@ def datapoint_context(level, datapoint_id, merged, asset_type_id=None, asset=Non
     """The ``context`` the app's ``validate_datapoint`` hook gets.
 
     ``level`` "type" or "asset"; ``merged`` the row as the gateway merges it
-    (over the type's or the parent's datapoint, not yet filled); ``asset``
+    (an asset's row over the type's datapoint, not yet filled); ``asset``
     the asset row (its ``address_params`` fill ``resolved``); ``connection``
     the connection row (its ``driver`` is ``driver``); ``inherited`` True
     when the datapoint comes from the asset's type and the call does not

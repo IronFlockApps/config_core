@@ -436,23 +436,29 @@ async def test_type_names_and_documents_are_checked():
     assert response["code"] == "validation_error"
 
 
-async def test_type_parent_cycle_is_refused():
+async def test_types_do_not_derive_from_each_other():
     fake, _, _, h = make()
-    base = await new_type(h, "name: Packer\ndatapoints: []\n")
-    child = await new_type(h, f"name: Packer P200\nparent: {base}\ndatapoints: []\n")
-    grandchild = await new_type(h, f"name: Packer P200 S\nparent: {child}\ndatapoints: []\n")
-    response = await put(h, f"id: {base}\nname: Packer\nparent: {grandchild}\ndatapoints: []\n")
-    assert response["code"] == "cycle"
-    response = await put(h, f"id: {base}\nname: Packer\nparent: {base}\ndatapoints: []\n")
-    assert response["code"] == "cycle"
-    response = await put(h, f"name: Orphan\nparent: {uuid.uuid4()}\ndatapoints: []\n")
-    assert response["code"] == "not_found"
-    # by name works, and a derived type's new datapoint avoids the parent's ids
-    await put(h, f"id: {base}\nname: Packer\ndatapoints: [{{name: Speed}}]\n")
-    response = await put(h, "name: Packer P300\nparent: Packer\n"
-                            "datapoints: [{name: Speed, unit: x}, {name: speed}]\n")
-    assert response["ok"] is True
-    assert sorted(response["datapoints"]["added"]) == ["speed", "speed_2"]
+    base = await new_type(h, "name: Packer\ndatapoints: [{name: Speed}]\n")
+    for key in ("parent", "parent_type_id"):
+        response = await put(h, f"name: Packer P200\n{key}: {base}\ndatapoints: []\n")
+        assert response["code"] == "invalid_value"
+        assert response["problems"] == [
+            f"{key}: asset types do not derive from each other - to start from a type, "
+            "copy it: read it with get_type, leave out id, give it a new name and "
+            "write it with put_type"]
+    assert len(fake.rows("asset_types")) == 1
+    # the copy is a type of its own; nothing names the type it came from
+    got = check(await h["get_type"](asset_type_id=base))
+    assert "parent" not in got and "children" not in got
+    document = yaml.safe_load(got["yaml"])
+    document.pop("id")
+    document["name"] = "Packer P200"
+    response = await put(h, document)
+    assert response["status"] == "applied"
+    assert response["datapoints"]["added"] == ["speed"]
+    assert all("parent_type_id" not in p for t, p in fake.payloads if t == "asset_types")
+    listed = check(await h["list_types"]())
+    assert all("parent_name" not in t for t in listed["asset_types"])
 
 
 async def test_preset_types_are_read_only():
@@ -480,9 +486,14 @@ async def test_preset_types_are_read_only():
     assert response["code"] == "preset"
     response = await put(h, "name: Mine\npreset: PackML\ndatapoints: []\n")
     assert response["code"] == "preset"
-    # deriving from a preset is how users change one
-    response = await put(h, "name: My packer\nparent: packml.machine\ndatapoints: []\n")
-    assert response["ok"] is True
+    # a copy of the preset is how users change one
+    assert "Copy it" in got["hint"]
+    copy = yaml.safe_load(got["yaml"])
+    for key in ("id", "preset", "preset_version"):
+        copy.pop(key)
+    copy["name"] = "My packer"
+    response = await put(h, copy)
+    assert response["ok"] is True, response
     # the seam never overwrites a user's type
     user_id = response["asset_type_id"]
     response = await write_preset_type(fake, {"id": user_id, "name": "X", "datapoints": []},
@@ -494,14 +505,10 @@ async def test_preset_types_are_read_only():
 async def test_delete_type_rules():
     fake, _, _, h = make()
     base = await new_type(h, "name: Base\ndatapoints: [{name: A}]\n")
-    child = await new_type(h, f"name: Child\nparent: {base}\ndatapoints: []\n")
+    seed(fake, "asset_instances", asset_id="a1", name="Machine 1", asset_type_id=base)
     response = check(await h["delete_type"](asset_type_id=base))
-    assert response["code"] == "in_use" and "Child" in response["problems"][0]
-    seed(fake, "asset_instances", asset_id="a1", name="Machine 1", asset_type_id=child)
-    response = check(await h["delete_type"](asset_type_id=child))
     assert response["code"] == "in_use" and "Machine 1" in response["problems"][0]
     seed(fake, "asset_instances", asset_id="a1", name="Machine 1", asset_type_id=None)
-    check(await h["delete_type"](asset_type_id=child))
     before = len(fake.payloads)
     response = check(await h["delete_type"](asset_type_id=base, dry_run=True))
     assert response["status"] == "dry_run" and len(fake.payloads) == before
@@ -551,7 +558,7 @@ async def test_create_asset_on_a_connection_with_a_type():
     row = fake.latest("asset_instances", asset_id=response["asset_id"])
     assert row["asset_type_id"] == tid and row["connection_id"] == cid
     assert row["address_params"] == {"db": 11} and row["enabled"] is True
-    assert row["configured_by"] == "agent" and row["parent_asset_id"] is None
+    assert row["configured_by"] == "agent" and "parent_asset_id" not in row
 
 
 async def test_asset_references_must_exist():
@@ -649,22 +656,23 @@ async def test_asset_hook_rejection_reaches_the_caller():
     assert fake.payloads == []
 
 
-async def test_asset_parent_cycle_and_foreign_parents():
+async def test_assets_do_not_contain_other_assets():
     fake, _, _, h = make()
     a = check(await h["create_asset"](fields={"name": "Line A"}))["asset_id"]
-    b = check(await h["create_asset"](fields={"name": "Cell B", "parent_asset_id": a}))["asset_id"]
-    c = check(await h["create_asset"](fields={"name": "Unit C", "parent_asset_id": "Cell B"}))
-    assert fake.latest("asset_instances", asset_id=c["asset_id"])["parent_asset_id"] == b
-    response = check(await h["update_asset"](asset_id=a, changes={"parent_asset_id": c["asset_id"]}))
-    assert response["code"] == "cycle"
-    response = check(await h["update_asset"](asset_id=a, changes={"parent_asset_id": a}))
-    assert response["code"] == "cycle"
-    foreign = str(uuid.uuid4())
-    response = check(await h["create_asset"](fields={"name": "Part X1", "parent_asset_id": foreign}))
-    assert response["code"] == "not_found"
-    fake2, _, _, h2 = make(foreign_parents=True)
-    response = check(await h2["create_asset"](fields={"name": "Part X1", "parent_asset_id": foreign}))
-    assert response["ok"] is True and "another collector" in response["warnings"][0]
+    expected = ["parent_asset_id: assets do not contain other assets - an asset is one "
+                "machine or device on one connection"]
+    response = check(await h["create_asset"](fields={"name": "Cell B", "parent_asset_id": a}))
+    assert response["code"] == "invalid_value" and response["problems"] == expected
+    response = check(await h["update_asset"](asset_id=a, changes={"parent_asset_id": None}))
+    assert response["code"] == "invalid_value" and response["problems"] == expected
+    response = check(await h["create_asset_with_connection"](
+        connection={"name": "PLC 1", "driver": "s7"},
+        asset={"name": "Cell B", "parent_asset_id": a}))
+    assert response["code"] == "invalid_value" and response["part"] == "asset"
+    assert [t for t, _ in fake.payloads] == ["asset_instances"]
+    assert "parent_asset_id" not in fake.payloads[0][1]
+    with pytest.raises(TypeError):
+        make(foreign_parents=True)
 
 
 async def test_update_asset_checks_params_when_the_type_changes():
@@ -735,12 +743,9 @@ async def test_set_asset_datapoints_partial_and_replace():
 
 async def test_delete_asset_marks_its_rows_deleted():
     fake, _, _, h = make()
-    parent = check(await h["create_asset"](fields={"name": "Line"}))["asset_id"]
     aid = check(await h["create_asset"](
-        fields={"name": "Meter 1", "parent_asset_id": parent},
+        fields={"name": "Meter 1"},
         datapoints=[{"name": "Power", "address": "holding:1"}]))["asset_id"]
-    response = check(await h["delete_asset"](asset_id=parent))
-    assert response["code"] == "in_use" and "Meter 1" in response["problems"][0]
     response = check(await h["delete_asset"](asset_id=aid, dry_run=True))
     assert response["status"] == "dry_run"
     assert fake.latest("asset_instances", asset_id=aid)["deleted"] is False
@@ -901,13 +906,11 @@ async def test_the_readme_example_type():
     example = re.search(r"### Asset types as YAML.*?```yaml\n(.*?)```", readme, re.S).group(1)
     document = yaml.safe_load(example)
     fake, _, _, h = make()
-    parent = await new_type(h, f"id: {document['parent']}\nname: Carton packer\ndatapoints: []\n")
     response = await put(h, example)
     assert response["status"] == "applied", response
     assert response["asset_type_id"] == document["id"]
     assert response["generated_ids"] == {"Glue temperature": "glue_temperature"}
     got = check(await h["get_type"](asset_type_id=document["id"]))
-    assert got["parent"]["asset_type_id"] == parent
     assert yaml.safe_load(got["yaml"])["defaults"] == {"slave_id": "{unit}"}
     assert (await put(h, got["yaml"]))["status"] == "no_change"
     cid = seed_connection(fake)

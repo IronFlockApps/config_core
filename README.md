@@ -55,7 +55,7 @@ the agent in the app's ai-template so it inspects `error-logs`,
 
 ```
 ironflock>=1.6.0
-ironflock-config-core @ git+https://github.com/RecordEvolutionApps/config_core.git@v2.3.0
+ironflock-config-core @ git+https://github.com/RecordEvolutionApps/config_core.git@v3.0.0
 ```
 
 In the app's `ProtocolAdapter.start_background(collector)` — the seam where
@@ -164,6 +164,17 @@ leaves out keeps its value (fleetdb carry-over), an explicit null clears it,
 and a delete is a row with `deleted: true`. Every row the tools write
 carries `configured_by` and `deleted: false` (or `true`).
 
+**The model is flat.** An asset type is a reading recipe that many assets
+share: its datapoint rows say what to read and how. A type does not derive
+from another type; to start from one (a preset included), copy it. An asset
+is one machine or device on one connection, with its own rows over the
+type's; it does not contain other assets. Classification with inheritance
+and plant or machine structure are not kept here (a later master-data app
+may write flattened types into a collector). Since 3.0 there is no
+`parent_type_id` or `parent_asset_id`: a type document that names a
+`parent` (or `parent_type_id`) and a call that passes `parent_asset_id` are
+refused (`invalid_value`) with that reason.
+
 ### Wiring
 
 ```python
@@ -177,7 +188,7 @@ failed = await register_asset_model_tools(
     validate_datapoint=validate_datapoint,      # optional, see below
     # secret_columns=(), topics=None, name_pattern=ASSET_NAME_PATTERN,
     # max_connections=200, max_assets=1000, max_types=500,
-    # foreign_parents=False, device_key=None,
+    # device_key=None,
 )
 ```
 
@@ -194,8 +205,6 @@ raises, like the other entry points. It can run next to
   nulls them (the `clear_on_delete` of the other entry points).
 - `name_pattern` — the rule for connection and asset names
   (`ASSET_NAME_PATTERN` by default; the Industrial Collector passes its own).
-- `foreign_parents` — accept a `parent_asset_id` that is not an asset of
-  this app, if it is a UUID (an asset of another collector, decision D11).
 - `max_connections` caps the live connections per gateway, `max_assets`
   and `max_types` the live assets and types of the project.
 
@@ -215,7 +224,7 @@ its gateway through its connection), connections to a gateway:
 - **Assets** are changed through the gateway of their connection: an asset
   whose connection, before or after the change, is on another gateway is
   refused with `other_gateway` and the gateway named. An asset without a
-  connection (one that only groups its parts) can be changed anywhere.
+  connection (nothing collects it yet) can be changed anywhere.
 - **Types** can be written through any gateway.
 
 ### Ids and names
@@ -225,9 +234,8 @@ its gateway through its connection), connections to a gateway:
   `asset_id`, or `id` in a type document); any UUID spelling is accepted
   and stored in its canonical lower-case form. Giving the id of a deleted
   row revives it (its stale columns are nulled). A tool that addresses one
-  connection, type or asset (and the `connection_id`, `asset_type_id`,
-  `parent_asset_id` and `parent` references) also takes the exact name of
-  a live one (connections: this gateway's first); the list filters take ids.
+  connection, type or asset (and the `connection_id` and `asset_type_id`
+  references) also takes the exact name of a live one (connections: this gateway's first); the list filters take ids.
 - **Datapoints:** a short readable id, made from the name when the
   datapoint is created and never changed afterwards; renaming changes
   `name` only. The rule (`datapoint_id_from_name`): ä/ö/ü/ß are spelled out
@@ -245,8 +253,8 @@ its gateway through its connection), connections to a gateway:
   change that datapoint).
   An entry without an id whose name equals a live datapoint's name is that
   datapoint (so a document written without ids does not re-create every
-  datapoint under a new id). Ids are unique within the type and its
-  ancestors, or within the asset's list (type, discovered and own rows).
+  datapoint under a new id). Ids are unique within the type, or within
+  the asset's list (type, discovered and own rows).
 - **Asset names** are labels but unique among the project's live assets
   (decision C7): readings, boards and alarms filter by `asset_name`. A
   deleted asset's name can be reused; a name differing only in case is a
@@ -269,8 +277,8 @@ everything, write nothing, return `would_write`) and `configured_by`.
 | `create_connection` | `app_connections.create` | `fields`, `connection_id`?, `dry_run` | `connection_id`, `applied` |
 | `update_connection` | `app_connections.update` | `connection_id`, `changes`, `expected_tsp`, `dry_run` | `changed_fields`, `previous` |
 | `delete_connection` | `app_connections.delete` | `connection_id`, `expected_tsp`, `dry_run` | `previous` |
-| `list_types` | `app_asset_types.list` | `include_deleted` | `asset_types` (with `parent_name`, `datapoint_count`, `asset_count`) |
-| `get_type` | `app_asset_types.get` | `asset_type_id` | `yaml` (the document), `asset_type`, `parent`, `children`, `used_by`, `_meta` |
+| `list_types` | `app_asset_types.list` | `include_deleted` | `asset_types` (with `datapoint_count`, `asset_count`) |
+| `get_type` | `app_asset_types.get` | `asset_type_id` | `yaml` (the document), `asset_type`, `used_by`, `_meta` |
 | `put_type` | `app_asset_types.put` | `document`, `asset_type_id`?, `expected_tsp`, `dry_run` | `asset_type_id`, `created`, `type_changes`, `datapoints` {`added`, `changed`, `removed`, `unchanged`}, `generated_ids` |
 | `delete_type` | `app_asset_types.delete` | `asset_type_id`, `expected_tsp`, `dry_run` | `previous_yaml` |
 | `list_assets` | `app_asset_instances.list` | `connection_id`, `asset_type_id`, `include_deleted` | `assets` (with `connection_name`, `gateway_id`, `type_name`, `live_status`) |
@@ -292,13 +300,12 @@ the call: `status: failed`, `code: write_failed`, with `written` and
 - `other_gateway` — the connection (or the asset's connection) belongs to
   another gateway; call the tool with that gateway's `device_key`.
 - `in_use` — a delete that would leave rows pointing at nothing (below).
-- `cycle` — a parent that would make the type or asset its own ancestor.
 - `preset` — a change to a preset type.
 
 **Fields.** A connection: `name`, `collect_interval` (whole seconds >= 1),
 `enabled`, `demo_mode` and the app's columns; created with
 `collect_interval: 5`, `enabled: true`, `demo_mode: false` unless given. An
-asset: `name`, `asset_type_id`, `connection_id`, `parent_asset_id`,
+asset: `name`, `asset_type_id`, `connection_id`,
 `address_params` (an object of text and number values, names of lower-case
 letters, digits and underscores), `description`, `enabled` (created
 `true`). Updates send only what changes, and write only the changed columns.
@@ -322,8 +329,7 @@ What can be checked without the device is checked before anything is
 written:
 
 - the connection exists, is live and on this gateway; the type exists and
-  is live; the parent exists and is live (or is foreign, see
-  `foreign_parents`) and makes no cycle;
+  is live;
 - **address parameters**: the asset's list as the gateway will merge it
   (the type's rows, the asset's own rows over them) needs every `{name}`
   placeholder in `address` and in the top-level text values of `protocol`
@@ -347,8 +353,8 @@ call leaves as stored is not judged again.
 
 #### Inherited datapoints
 
-The datapoints an asset collects from its type (the type chain's rows with
-the asset's own row merged over them) are judged by `validate_datapoint`
+The datapoints an asset collects from its type (the type's rows with the
+asset's own row merged over them) are judged by `validate_datapoint`
 with the asset's connection, its address parameters and `inherited: true`
 whenever a call changes that combination:
 
@@ -357,7 +363,7 @@ whenever a call changes that combination:
 | `create_asset`, `create_asset_with_connection` | the type's datapoints the call does not write |
 | `update_asset` with another `asset_type_id`, `connection_id` or `address_params` | the asset's whole list (the type's and its own rows) |
 | `update_connection` changing an app column (`driver`, a unit, ...) | the whole list of every live asset on the connection |
-| `put_type` (and `write_preset_type`) | the datapoints whose merged row changes, on every live asset with a connection of the type and of the types derived from it |
+| `put_type` (and `write_preset_type`) | the datapoints whose row changes, on every live asset of the type that has a live connection |
 | `set_asset_datapoints` removing an own row over a type's datapoint | that datapoint as the type says it |
 
 Nothing is judged for an asset without a live connection (nothing collects
@@ -372,13 +378,20 @@ or move them to a connection that fits.
 
 **Bounds.** At most 20000 hook calls per tool call for these checks (past
 that, a warning; the gateway reports the rest). Table reads beyond the
-call's usual ones: `update_asset` one read of the asset's own rows and one
-per type in its old and new chain; `update_connection` and `put_type` one
-read each of `asset_instances`, `connections` / `asset_types`, then the
-datapoint rows of the types involved and the own rows of the assets
-involved, one read per entity up to 10 entities, else one read of the whole
-table (if that read hits the 10000-row limit, what it finds is a warning,
-not a refusal).
+call's usual ones:
+
+| Call | Reads for the check |
+|---|---|
+| `create_asset`, `create_asset_with_connection` | none beyond the type's datapoint rows (1), which the call reads anyway |
+| `update_asset` | the asset's own rows (1), the datapoint rows of the old and of the new type (1 each) |
+| `update_connection` | `asset_instances` (1), `asset_types` (1), the datapoint rows of the assets' types and the assets' own rows |
+| `put_type` | `asset_instances` (1), `connections` (1), the own rows of the type's assets |
+| `set_asset_datapoints` | none beyond its usual reads |
+
+"The rows of several types or assets" is one read per type or asset up to
+10 of them, else one read of the whole table (if that read hits the
+10000-row limit, what it finds is a warning, not a refusal). A type with 40
+assets costs `put_type` 5 reads in all.
 
 ### The validation hooks
 
@@ -409,7 +422,7 @@ protocol's keys), plus `change_detection` on an asset. `context`:
 | `connection` | `None` | the connection row, or `None` |
 | `asset_type_id` | the type | the asset's type, or `None` |
 | `asset` | `None` | the asset row (candidate) |
-| `merged` | the row over its parent's datapoint | the row over the type's (or discovered) datapoint, as the gateway merges it |
+| `merged` | the row itself | the row over the type's (or discovered) datapoint, as the gateway merges it |
 | `inherited` | `False` | `True` when the datapoint comes from the type and the call does not write it (see [Inherited datapoints](#inherited-datapoints)); `False` for a row the call writes, or an own row judged again |
 | `resolved` | `None` | `merged` with the asset's `address_params` filled in as the gateway's resolver fills them (`{{`/`}}` are literal braces), or `None` when a parameter is missing or malformed (the tools report that themselves) |
 
@@ -433,7 +446,6 @@ text, JSON text or an already parsed object.
 id: 6f1c2d4e-0b7a-4c55-9d0e-3a5b8f7e2c11   # left out on a new type: generated
 name: Carton packer P200                    # unique among live types
 description: Packs cartons, glue unit from 2021 on
-parent: 2b0f6e8a-91c4-4f3e-a2d7-5c8e1b9f4a60   # optional: the type it derives from
 defaults:                                   # written into each datapoint that does not set the key
   word_order: little
   slave_id: "{unit}"
@@ -460,11 +472,12 @@ datapoints:
 ```
 
 - **Top-level keys:** `id` (or `asset_type_id`), `name`, `description`,
-  `parent` (or `parent_type_id`; an id, or the exact name of a live type),
   `defaults`, `datapoints` (required; `[]` for a type without datapoints,
   so a document missing the list never deletes a type's datapoints). `preset` and `preset_version` appear on a
   preset type when it is read. Any other key is refused; `driver` and
-  `protocol` with the reason that a type names no protocol (decision C6).
+  `protocol` with the reason that a type names no protocol (decision C6),
+  `parent` and `parent_type_id` with the reason that types do not derive
+  from each other (copy the type instead).
 - **A datapoint entry:** `id` (or `datapoint_id`), the core keys `name`,
   `unit`, `data_type`, `scale`, `semantic`, `values`, `description`,
   `demo_value`, `demo_variance`, `address` into their columns; **every
@@ -480,16 +493,11 @@ datapoints:
   given as `defaults`.
 - **Reading:** datapoints are sorted by id; empty columns are left out;
   numbers and the `demo_value` text come back as numbers or booleans.
-- **Parents:** the parent must exist and be live; a parent that would make
-  a cycle is refused. A derived type's new datapoint gets an id that is not
-  used by an ancestor; an entry without an id named like an ancestor's
-  datapoint is that datapoint (an override). Where the tools need an
-  asset's list (address parameters, the checks below) they merge the whole
-  chain, root first, as the resolver merges rows; collector_core 4.0's
-  resolver itself still reads the asset's type alone (`type_chain`).
 - **Presets:** a type with `preset` set is shipped by the app. `put_type`
   and `delete_type` refuse it (`code: preset`), and no tool writes a type
-  with `preset`. Users derive their own type from it (`parent: <its id>`).
+  with `preset`. To change one, a user copies it: the document from
+  `get_type` without `id`, `preset` and `preset_version`, under a new name,
+  written with `put_type` (a tool that makes the copy is planned).
 
 ### An asset's own datapoints
 
@@ -516,12 +524,11 @@ or a YAML text of such a list or of a `{defaults, datapoints}` mapping;
 
 - **A connection** with live assets on it is refused (`in_use`, the assets
   named): delete them or move them (`update_asset connection_id`) first.
-- **A type** that live assets use, or that live types derive from, is
-  refused (`in_use`, both named). Otherwise the type and all its datapoint
+- **A type** that live assets use is refused (`in_use`, the assets
+  named). Otherwise the type and all its datapoint
   rows get `deleted: true`; `previous_yaml` re-creates it through
   `put_type`.
-- **An asset** with live parts (`parent_asset_id` pointing at it) is
-  refused. Otherwise the asset and all its own datapoint rows get
+- **An asset**: the asset and all its own datapoint rows get
   `deleted: true`; its readings stay, its name can be reused, and
   `previous` / `previous_datapoints` re-create it through `create_asset`
   with the same `asset_id`.
@@ -580,7 +587,7 @@ YAML number); `deleted` lists asset entries with `deleted: true`. The id
 rule, the defaults, the name rule per level and the hook (with the
 `context` of `datapoint_context(...)`, `merged` being the row itself) are
 the tools'. What it cannot know without a store: the datapoints that exist
-(pass `known_ids`), the parent chain, names taken by other types, and the
+(pass `known_ids`), names taken by other types, and the
 assets of a type. `preset` keys are a warning (only `write_preset_type`
 writes them). Never raises for a bad document.
 
@@ -762,7 +769,7 @@ dict tells it how to recover). Envelope:
            protected_column | invalid_value | secret_rejected |
            limit_exceeded | validation_error | conflict | link_error |
            write_failed | internal_error
-           (asset-model tools also: other_gateway | in_use | cycle | preset),
+           (asset-model tools also: other_gateway | in_use | preset),
  "problems": [...], "warnings": [...], "ignored": [...],
  "suggestions": [...], "hint": "..."}
 ```

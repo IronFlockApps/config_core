@@ -235,3 +235,13 @@ def test_the_packer_example_parses_as_put_type_writes_it():
         stored = rows[row["datapoint_id"]]
         for column in row_columns("type"):
             assert stored.get(column) == row[column], column
+
+
+def test_a_type_document_that_names_a_parent_is_refused():
+    for key in ("parent", "parent_type_id"):
+        doc = parse_datapoint_document(f"name: T\n{key}: base\ndatapoints: []")
+        assert doc.problems == [
+            f"{key}: asset types do not derive from each other - to start from a type, "
+            "copy it: read it with get_type, leave out id, give it a new name and write "
+            "it with put_type"]
+        assert doc.header == {"name": "T"}

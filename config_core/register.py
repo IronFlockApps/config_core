@@ -232,8 +232,7 @@ async def register_asset_model_tools(ironflock, *, connection_columns=(),
                                      secret_columns=(), topics=None,
                                      name_pattern=ASSET_NAME_PATTERN,
                                      max_connections=200, max_assets=1000,
-                                     max_types=500, foreign_parents=False,
-                                     device_key=None):
+                                     max_types=500, device_key=None):
     """Register the asset-model tools (collector_core >= 4.0 tables:
     ``connections``, ``asset_types``, ``asset_type_datapoints``,
     ``asset_instances``, ``asset_datapoints``; ``resolved_datapoints`` and
@@ -257,9 +256,11 @@ async def register_asset_model_tools(ironflock, *, connection_columns=(),
       ``context``: ``level`` ("type" or "asset"), ``datapoint_id``,
       ``driver`` and ``connection`` (None for a type datapoint and for an
       asset without a connection), ``asset_type_id``, ``asset`` (None for a
-      type) and ``merged`` (the row over what the type says, as the gateway
-      will merge it). A type datapoint's address may hold ``{name}``
-      placeholders.
+      type), ``merged`` (the row over what the type says, as the gateway
+      will merge it), ``inherited`` (True when the datapoint comes from the
+      asset's type and the call does not write it) and ``resolved``
+      (``merged`` with the asset's address parameters filled in, or None).
+      A type datapoint's address may hold ``{name}`` placeholders.
     * ``secret_columns`` -- its ``secret: true`` connection columns: never
       echoed back, nulled on delete.
 
@@ -267,9 +268,7 @@ async def register_asset_model_tools(ironflock, *, connection_columns=(),
     mapped to None is skipped. ``name_pattern`` is the rule for connection
     and asset names. ``max_connections`` caps the connections per gateway,
     ``max_assets`` and ``max_types`` the live assets and types of the
-    project. ``foreign_parents=True`` accepts a ``parent_asset_id`` that is
-    not an asset of this app (a UUID of another collector's asset).
-    ``device_key`` defaults to the DEVICE_KEY env var.
+    project. ``device_key`` defaults to the DEVICE_KEY env var.
     """
     merged = dict(MODEL_TOPICS)
     merged.update(topics or {})
@@ -292,7 +291,7 @@ async def register_asset_model_tools(ironflock, *, connection_columns=(),
             validate_datapoint=validate_datapoint,
             secret_columns=secret_columns, name_pattern=name_pattern,
             max_connections=max_connections, max_assets=max_assets,
-            max_types=max_types, foreign_parents=foreign_parents,
+            max_types=max_types,
         )
         return store, model_handlers(store, cfg)
 
