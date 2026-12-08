@@ -7,15 +7,23 @@ writes, soft delete, verification, never-raise agent responses).
 datapoints catalog, datapoint_settings, assetstatus);
 ``register_config_tools`` manages any named-row config table.
 ``register_asset_model_tools`` serves the asset model of collector_core >= 4.0
-(connections, asset types as YAML, assets keyed by generated ids).
+(connections, asset types as YAML, assets keyed by generated ids);
+``parse_datapoint_document`` checks a type document or an asset's datapoint
+list with the same rules, without a store.
 See README.md for the full contract.
 """
 
-__version__ = "2.2.0"
+__version__ = "2.3.0"
 
 from .collector import (
     RECOMMENDED_PROMPT_GUIDANCE,
     SQL_DIAGNOSTICS_GUIDANCE,
+)
+from .documents import (
+    DatapointDocument,
+    datapoint_context,
+    parse_datapoint_document,
+    parse_datapoint_document_async,
 )
 from .handlers import (
     ASSET_NAME_PATTERN,
@@ -46,8 +54,12 @@ __all__ = [
     "MODEL_TOPICS",
     "RECOMMENDED_PROMPT_GUIDANCE",
     "SQL_DIAGNOSTICS_GUIDANCE",
+    "DatapointDocument",
     "coerce_rpc_args",
+    "datapoint_context",
     "datapoint_id_from_name",
+    "parse_datapoint_document",
+    "parse_datapoint_document_async",
     "register_asset_model_tools",
     "register_asset_tools",
     "register_config_tools",

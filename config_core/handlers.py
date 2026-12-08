@@ -475,6 +475,27 @@ async def _run_hook(hook, *args, what="validate function"):
             result = await result
     except Exception as e:
         return None, [f"validation failed: {e}"]
+    return _hook_verdict(result, what)
+
+
+def _run_hook_sync(hook, *args, what="validate function"):
+    """``_run_hook`` for a caller without an event loop: the same verdicts.
+    An async hook cannot be awaited here; its coroutine is closed and the
+    call is a problem that names the async entry point to use."""
+    try:
+        result = hook(*args)
+    except Exception as e:
+        return None, [f"validation failed: {e}"]
+    if asyncio.iscoroutine(result):
+        result.close()
+        return None, [
+            f"the app's {what} is async - use the async variant of this call"
+        ]
+    return _hook_verdict(result, what)
+
+
+def _hook_verdict(result, what):
+    """(value, problems) from what a hook returned (see _run_hook)."""
     if (
         not isinstance(result, tuple)
         or len(result) != 2

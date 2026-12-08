@@ -104,6 +104,10 @@ def datapoint_id_from_name(name, taken=()):
     leading or trailing ones; it is cut to 48 characters. An empty result is
     ``datapoint``. When the id is taken, ``_2``, ``_3``, ... is appended.
     ``Glue temperature`` -> ``glue_temperature``.
+
+    ``taken`` is compared without regard to case: a migrated datapoint keeps
+    its old tag name as id (``PV_B1``), and a new ``pv_b1`` next to it would
+    be a different datapoint that reads like the same one.
     """
     text = "".join(_TRANSLITERATE.get(ch, ch) for ch in str(name or ""))
     text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode()
@@ -111,7 +115,7 @@ def datapoint_id_from_name(name, taken=()):
     text = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", "_", text)
     text = re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
     text = text[:_ID_BASE_MAX].strip("_") or "datapoint"
-    taken = set(taken)
+    taken = {str(t).casefold() for t in taken}
     candidate, number = text, 2
     while candidate in taken:
         candidate = f"{text}_{number}"
@@ -183,7 +187,7 @@ def _compare_form(column, value):
     """The form two values of ``column`` are compared in."""
     if empty(value):
         return None
-    if column in JSON_COLUMNS:
+    if column in JSON_COLUMNS or column == "address_params":
         parsed = json_object(value)
         return _plain(parsed if parsed is not None else value)
     if column in NUMBER_COLUMNS:
@@ -578,6 +582,87 @@ def check_address_params(merged_rows, params):
             "but the asset does not set it in address_params"
         )
     return problems
+
+
+def address_param_issues(merged_rows, params):
+    """{datapoint_id: set of issues} of an asset's list against its
+    ``address_params``: ``("missing", name)`` for a placeholder without a
+    value, ``("malformed", text)`` for a malformed placeholder. The same
+    findings as :func:`check_address_params`, per datapoint, so a change can
+    be judged by what it adds."""
+    issues = {}
+    for datapoint_id, row in merged_rows.items():
+        names, found = datapoint_placeholders(datapoint_id, row)
+        found_issues = {("malformed", text) for text in found}
+        found_issues |= {("missing", name) for name in names if params.get(name) is None}
+        if found_issues:
+            issues[datapoint_id] = found_issues
+    return issues
+
+
+def fill_placeholders(text, params):
+    """(filled_text, problem): ``text`` with every ``{name}`` replaced by
+    ``params[name]`` and ``{{``/``}}`` turned into single braces, the rule of
+    collector_core's ``resolver.fill_placeholders`` (a whole number renders
+    without a decimal point). A placeholder without a value, an invalid name
+    or a single brace is a problem, and the text stays unfilled."""
+    problems = []
+
+    def replace(match):
+        token = match.group(0)
+        if token == "{{":
+            return "{"
+        if token == "}}":
+            return "}"
+        name = match.group(1)
+        if name is None:
+            problems.append(f"has a single '{token}'; write {token}{token} for a literal brace")
+        elif not _PARAM_NAME.fullmatch(name):
+            problems.append(
+                f"has the placeholder '{token}', and '{name}' is not a valid address "
+                "parameter name (lower-case letters, digits and underscores)")
+        else:
+            value = params.get(name)
+            if value is None:
+                problems.append(
+                    f"needs the address parameter '{name}', which the asset does not set")
+            elif isinstance(value, bool) or not isinstance(value, (str, int, float)):
+                problems.append(f"the address parameter '{name}' is not a text or a number")
+            elif isinstance(value, float) and value.is_integer():
+                return str(int(value))
+            else:
+                return str(value)
+        return token
+
+    filled = _TOKEN.sub(replace, text)
+    return (text, problems[0]) if problems else (filled, None)
+
+
+def fill_address_params(datapoint_id, row, params):
+    """(filled_row, problem): ``row`` (merged datapoint columns) with the
+    placeholders in ``address`` and in the top-level text values of
+    ``protocol`` filled from ``params``, as the gateway's resolver fills
+    them; ``(None, problem)`` when one cannot be filled -- the gateway then
+    keeps the asset's last list (``asset_status.resolve_detail``)."""
+    filled = dict(row)
+    if isinstance(filled.get("address"), str):
+        text, problem = fill_placeholders(filled["address"], params)
+        if problem:
+            return None, f"Datapoint {datapoint_id}: the address '{filled['address']}' {problem}."
+        filled["address"] = text
+    protocol = json_object(filled.get("protocol"))
+    if protocol is not None:
+        result = {}
+        for key, value in protocol.items():
+            if isinstance(value, str):
+                text, problem = fill_placeholders(value, params)
+                if problem:
+                    return None, (f"Datapoint {datapoint_id}: the protocol key {key} "
+                                  f"'{value}' {problem}.")
+                value = text
+            result[key] = value
+        filled["protocol"] = result
+    return filled, None
 
 
 def parse_address_params(value):

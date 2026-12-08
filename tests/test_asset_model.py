@@ -614,9 +614,14 @@ async def test_asset_own_datapoints_ids_and_deviations():
     assert glue["unit"] is None              # as the type says
     speed = fake.latest("asset_datapoints", asset_id=aid, datapoint_id="line_speed")
     assert speed["change_detection"] is True
-    context = seen[-1]
+    context = next(c for c in seen if c["datapoint_id"] == "line_speed")
     assert context["level"] == "asset" and context["driver"] == "s7"
     assert context["merged"]["data_type"] in ("REAL",)
+    assert context["inherited"] is False
+    # the type's datapoints the asset does not override are judged too
+    inherited = {c["datapoint_id"]: c for c in seen if c.get("inherited")}
+    assert set(inherited) == {"state", "carton_count"}
+    assert inherited["state"]["resolved"]["address"] == "DB12.DBW0"
 
 
 async def test_missing_address_parameter_in_own_rows():

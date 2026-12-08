@@ -55,7 +55,7 @@ the agent in the app's ai-template so it inspects `error-logs`,
 
 ```
 ironflock>=1.6.0
-ironflock-config-core @ git+https://github.com/RecordEvolutionApps/config_core.git@v2.1.0
+ironflock-config-core @ git+https://github.com/RecordEvolutionApps/config_core.git@v2.3.0
 ```
 
 In the app's `ProtocolAdapter.start_background(collector)` — the seam where
@@ -239,6 +239,10 @@ its gateway through its connection), connections to a gateway:
   `glue_temperature`, `GlueTemp` -> `glue_temp`. A caller may give the id
   explicitly when the datapoint is created. Existing ids of another shape
   (a migrated datapoint keeps its old tag name) are accepted as they are.
+  Ids are compared **without regard to case** when a new one is made or
+  given: next to a migrated `PV_B1`, a new datapoint named "PV B1" gets
+  `pv_b1_2`, and an explicit new id `pv_b1` is refused (give `PV_B1` to
+  change that datapoint).
   An entry without an id whose name equals a live datapoint's name is that
   datapoint (so a document written without ids does not re-create every
   datapoint under a new id). Ids are unique within the type and its
@@ -331,7 +335,50 @@ written:
   parameter it now needs; `get_asset` reports them under `checks`;
 - new datapoint ids are well-formed and unique; every new datapoint has a
   name (an id alone becomes the name on a type);
-- the app's hooks (next).
+- the app's hooks (next), on the rows a call writes **and on the datapoints
+  an asset collects from its type** (below).
+
+**Only what a change breaks is refused.** A datapoint (or an address
+parameter) that already failed before the change, and still does, is a
+warning, never a refusal: a type, an asset or a connection that is broken
+today (written before 2.3, or migrated) can be fixed one step at a time,
+and an edit of one part never fails because of another. Likewise a row a
+call leaves as stored is not judged again.
+
+#### Inherited datapoints
+
+The datapoints an asset collects from its type (the type chain's rows with
+the asset's own row merged over them) are judged by `validate_datapoint`
+with the asset's connection, its address parameters and `inherited: true`
+whenever a call changes that combination:
+
+| Call | What is judged |
+|---|---|
+| `create_asset`, `create_asset_with_connection` | the type's datapoints the call does not write |
+| `update_asset` with another `asset_type_id`, `connection_id` or `address_params` | the asset's whole list (the type's and its own rows) |
+| `update_connection` changing an app column (`driver`, a unit, ...) | the whole list of every live asset on the connection |
+| `put_type` (and `write_preset_type`) | the datapoints whose merged row changes, on every live asset with a connection of the type and of the types derived from it |
+| `set_asset_datapoints` removing an own row over a type's datapoint | that datapoint as the type says it |
+
+Nothing is judged for an asset without a live connection (nothing collects
+it), and without a `validate_datapoint` hook nothing extra is read.
+
+A refusal is `validation_error` with one line per broken datapoint, naming
+the first asset it fails on and how many others (`datapoint state on asset
+'Press 00': ... (it fails on 39 more asset(s) too: ...)`), at most 20 lines,
+and `failing_assets` (`asset_id`, `name`, `datapoints`; at most 100). The
+hint says how to get out: fix the datapoint, override it on those assets,
+or move them to a connection that fits.
+
+**Bounds.** At most 20000 hook calls per tool call for these checks (past
+that, a warning; the gateway reports the rest). Table reads beyond the
+call's usual ones: `update_asset` one read of the asset's own rows and one
+per type in its old and new chain; `update_connection` and `put_type` one
+read each of `asset_instances`, `connections` / `asset_types`, then the
+datapoint rows of the types involved and the own rows of the assets
+involved, one read per entity up to 10 entities, else one read of the whole
+table (if that read hits the 10000-row limit, what it finds is a warning,
+not a refusal).
 
 ### The validation hooks
 
@@ -363,10 +410,14 @@ protocol's keys), plus `change_detection` on an asset. `context`:
 | `asset_type_id` | the type | the asset's type, or `None` |
 | `asset` | `None` | the asset row (candidate) |
 | `merged` | the row over its parent's datapoint | the row over the type's (or discovered) datapoint, as the gateway merges it |
+| `inherited` | `False` | `True` when the datapoint comes from the type and the call does not write it (see [Inherited datapoints](#inherited-datapoints)); `False` for a row the call writes, or an own row judged again |
+| `resolved` | `None` | `merged` with the asset's `address_params` filled in as the gateway's resolver fills them (`{{`/`}}` are literal braces), or `None` when a parameter is missing or malformed (the tools report that themselves) |
 
-A type's addresses may hold `{name}` placeholders, so a check of an address
-shape has to tolerate them there (or check `merged` on the asset, after
-substituting). The problems come back prefixed with `datapoint <id>: `. A
+On an inherited check `datapoint` is the merged row (plus the asset's
+`change_detection`) and the hook's returned row is not written: only its
+problems count. A type's addresses may hold `{name}` placeholders, so a
+check of an address shape has to tolerate them there (or check `resolved`
+on the asset). The problems come back prefixed with `datapoint <id>: `. A
 hook that returns a column that is not a datapoint column is reported as an
 app bug.
 
@@ -432,8 +483,10 @@ datapoints:
 - **Parents:** the parent must exist and be live; a parent that would make
   a cycle is refused. A derived type's new datapoint gets an id that is not
   used by an ancestor; an entry without an id named like an ancestor's
-  datapoint is that datapoint (an override). Resolving the chain is the
-  gateway's.
+  datapoint is that datapoint (an override). Where the tools need an
+  asset's list (address parameters, the checks below) they merge the whole
+  chain, root first, as the resolver merges rows; collector_core 4.0's
+  resolver itself still reads the asset's type alone (`type_chain`).
 - **Presets:** a type with `preset` set is shipped by the app. `put_type`
   and `delete_type` refuse it (`code: preset`), and no tool writes a type
   with `preset`. Users derive their own type from it (`parent: <its id>`).
@@ -497,6 +550,66 @@ version again writes nothing), a user type with the same id is refused, and
 a name already in use is only a warning. Rows carry `configured_by:
 "preset"` unless told otherwise. It returns the `put_type` response and
 never raises.
+
+### Checking a document without a store: `parse_datapoint_document`
+
+An app checks a type document or an asset's datapoint list before anything
+is written (its validation RPC, the examples in its documentation) with the
+code `put_type` and `set_asset_datapoints` run:
+
+```python
+from config_core import parse_datapoint_document   # parse_datapoint_document_async for an async hook
+
+doc = parse_datapoint_document(
+    document,                  # YAML/JSON text or parsed: type document, {defaults, datapoints} or a list
+    level=None,                # "type" | "asset"; None: a mapping with other keys is a type
+    defaults=None,             # a separate defaults block, as set_asset_datapoints takes it
+    known_ids=(),              # ids that exist: kept in any shape, never generated again
+    validate_datapoint=None,   # the app's hook, called per row with the tools' context
+    connection=None, asset=None, asset_type_id=None,   # what the context says
+)
+doc.ok, doc.kind, doc.rows, doc.problems, doc.warnings
+doc.generated_ids, doc.header, doc.defaults, doc.sources, doc.deleted
+```
+
+`rows` are the full rows `put_type` writes (`datapoint_id` and every column
+of the level, `protocol` a dict), for the entries without problems, in
+document order. `problems` name the datapoint or the key; `sources` maps an
+id to the entry as written (for checks on the raw text, e.g. an unquoted
+YAML number); `deleted` lists asset entries with `deleted: true`. The id
+rule, the defaults, the name rule per level and the hook (with the
+`context` of `datapoint_context(...)`, `merged` being the row itself) are
+the tools'. What it cannot know without a store: the datapoints that exist
+(pass `known_ids`), the parent chain, names taken by other types, and the
+assets of a type. `preset` keys are a warning (only `write_preset_type`
+writes them). Never raises for a bad document.
+
+### Rows the migration wrote
+
+The gateway migrates an install by writing `connections`,
+`asset_instances` and `asset_datapoints` directly (`configured_by:
+migration`), not through these tools. Those rows stay readable and
+editable:
+
+- **Old tag names as ids** (`SET_ACT_POSITION`, `Spannung_L1_N`,
+  `rChamberTemp1`) are kept and never renamed. `get_asset` followed by
+  `set_asset_datapoints` with its `own_datapoints` unchanged (merge or
+  `replace`, list or YAML) writes nothing; changing one entry writes only
+  that row's changed columns. New ids never collide with them in any case.
+- **Names off the pattern** (`PLC-1`, `S7-1214C DB1`, `123`): an update
+  that sends the stored name back (a board form sends the whole row) is not
+  refused and does not re-check uniqueness; renaming to a name that does
+  not match the pattern still is. Reviving a deleted id with its old name
+  (the undo of a delete) is accepted too, and the revived asset keeps its
+  old datapoint ids.
+- **Doubled braces** in addresses and protocol text are literal braces,
+  never address parameters.
+- **Missing or null optional columns**, text numbers, `address_params`
+  stored as JSON text, assets without type or datapoints: read, compared
+  and written like any other row.
+- An edited row gets the caller's `configured_by` (`agent` or `board`).
+- A stored row the app's hook would word differently today is not judged
+  again until it is changed.
 
 ### YAML
 
