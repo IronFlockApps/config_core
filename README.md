@@ -55,7 +55,7 @@ the agent in the app's ai-template so it inspects `error-logs`,
 
 ```
 ironflock>=1.6.0
-ironflock-config-core @ git+https://github.com/RecordEvolutionApps/config_core.git@v3.0.0
+ironflock-config-core @ git+https://github.com/RecordEvolutionApps/config_core.git@v3.1.0
 ```
 
 In the app's `ProtocolAdapter.start_background(collector)` — the seam where
@@ -242,15 +242,27 @@ its gateway through its connection), connections to a gateway:
   (`ae`, `oe`, `ue`, `ss`), other accents dropped, a camelCase boundary
   becomes `_`, the text is lower-cased, every run of other characters
   becomes one `_`, it is cut to 48 characters, an empty result is
-  `datapoint`, and a taken id gets `_2`, `_3`, ... A new id always matches
-  `DATAPOINT_ID_PATTERN` (`^[a-z0-9_]{1,64}$`): `Glue temperature` ->
-  `glue_temperature`, `GlueTemp` -> `glue_temp`. A caller may give the id
-  explicitly when the datapoint is created. Existing ids of another shape
-  (a migrated datapoint keeps its old tag name) are accepted as they are.
+  `datapoint`, and a taken id gets `_2`, `_3`, ... An id made from a name
+  always matches `DATAPOINT_ID_PATTERN` (`^[a-z0-9_]{1,64}$`): `Glue
+  temperature` -> `glue_temperature`, `GlueTemp` -> `glue_temp`. A caller
+  may give the id explicitly when the datapoint is created (`id:` in the
+  entry); since 3.1 such an id matches `EXPLICIT_DATAPOINT_ID_PATTERN`
+  (`^[A-Za-z0-9_]{1,64}$`), so upper and mixed case are allowed when the
+  document gives them. That is how a type takes over the old tag names of
+  migrated machines (`SET_ACT_POSITION`, `rChamberTemp1`), under which
+  their readings are stored. Existing ids of another shape (a migrated
+  datapoint keeps its old tag name, spaces or dots included) are accepted
+  as they are.
   Ids are compared **without regard to case** when a new one is made or
   given: next to a migrated `PV_B1`, a new datapoint named "PV B1" gets
   `pv_b1_2`, and an explicit new id `pv_b1` is refused (give `PV_B1` to
-  change that datapoint).
+  change that datapoint); two new ids of one document that differ only in
+  case are refused too. Between a type and the own rows of its assets
+  (`put_type` adding a datapoint, `update_asset` giving an asset a type):
+  a type datapoint id that differs from an asset's own row only in case
+  would make the gateway collect both, so it is refused when the type's id
+  has upper-case letters, and a warning naming the id to use when it is
+  lower case (3.0 accepted that, so 3.1 does not refuse it).
   An entry without an id whose name equals a live datapoint's name is that
   datapoint (so a document written without ids does not re-create every
   datapoint under a new id). Ids are unique within the type, or within
@@ -279,10 +291,11 @@ everything, write nothing, return `would_write`) and `configured_by`.
 | `delete_connection` | `app_connections.delete` | `connection_id`, `expected_tsp`, `dry_run` | `previous` |
 | `list_types` | `app_asset_types.list` | `include_deleted` | `asset_types` (with `datapoint_count`, `asset_count`) |
 | `get_type` | `app_asset_types.get` | `asset_type_id` | `yaml` (the document), `asset_type`, `used_by`, `_meta` |
-| `put_type` | `app_asset_types.put` | `document`, `asset_type_id`?, `expected_tsp`, `dry_run` | `asset_type_id`, `created`, `type_changes`, `datapoints` {`added`, `changed`, `removed`, `unchanged`}, `generated_ids` |
+| `put_type` | `app_asset_types.put` | `document`, `asset_type_id`?, `expected_tsp`, `dry_run` | `asset_type_id`, `created`, `type_changes`, `datapoints` {`added`, `changed`, `removed`, `unchanged`}, `generated_ids`, `affected_assets`, `affected_count` (3.1, see [What a type change reaches](#what-a-type-change-reaches)) |
+| `copy_type` (3.1) | `app_asset_types.copy` | `asset_type_id`, `name`, `description`?, `dry_run` | as `put_type`, plus `copied_from` {`asset_type_id`, `name`, `preset`, `preset_version`} |
 | `delete_type` | `app_asset_types.delete` | `asset_type_id`, `expected_tsp`, `dry_run` | `previous_yaml` |
 | `list_assets` | `app_asset_instances.list` | `connection_id`, `asset_type_id`, `include_deleted` | `assets` (with `connection_name`, `gateway_id`, `type_name`, `live_status`) |
-| `get_asset` | `app_asset_instances.get` | `asset_id` | `asset`, `connection`, `asset_type`, `own_datapoints`, `resolved_datapoints` (at most 500; `resolved_count`), `live_status`, `checks`, `_meta` |
+| `get_asset` | `app_asset_instances.get` | `asset_id` | `asset`, `connection`, `asset_type`, `own_datapoints`, `deviations` (3.1, see [An asset's own datapoints](#an-assets-own-datapoints)), `resolved_datapoints` (at most 500; `resolved_count`), `live_status`, `checks`, `_meta` |
 | `create_asset` | `app_asset_instances.create` | `fields`, `asset_id`?, `datapoints`, `defaults`, `dry_run` | `asset_id`, `applied`, `datapoints` |
 | `update_asset` | `app_asset_instances.update` | `asset_id`, `changes`, `expected_tsp`, `dry_run` | `changed_fields`, `previous` |
 | `set_asset_datapoints` | `app_asset_instances.set_datapoints` | `asset_id`, `datapoints`, `defaults`, `replace`, `dry_run` | `datapoints` {`added`, `changed`, `removed`, `unchanged`, `generated_ids`} |
@@ -367,7 +380,8 @@ whenever a call changes that combination:
 | `set_asset_datapoints` removing an own row over a type's datapoint | that datapoint as the type says it |
 
 Nothing is judged for an asset without a live connection (nothing collects
-it), and without a `validate_datapoint` hook nothing extra is read.
+it), and without a `validate_datapoint` hook nothing is judged (`put_type`
+still reads the own rows of the type's assets, for `affected_assets`).
 
 A refusal is `validation_error` with one line per broken datapoint, naming
 the first asset it fails on and how many others (`datapoint state on asset
@@ -385,13 +399,45 @@ call's usual ones:
 | `create_asset`, `create_asset_with_connection` | none beyond the type's datapoint rows (1), which the call reads anyway |
 | `update_asset` | the asset's own rows (1), the datapoint rows of the old and of the new type (1 each) |
 | `update_connection` | `asset_instances` (1), `asset_types` (1), the datapoint rows of the assets' types and the assets' own rows |
-| `put_type` | `asset_instances` (1), `connections` (1), the own rows of the type's assets |
+| `put_type` | `asset_instances` (1), `connections` (1), the own rows of the type's assets (read since 3.1 also without a hook, for what the change reaches) |
 | `set_asset_datapoints` | none beyond its usual reads |
 
 "The rows of several types or assets" is one read per type or asset up to
 10 of them, else one read of the whole table (if that read hits the
 10000-row limit, what it finds is a warning, not a refusal). A type with 40
 assets costs `put_type` 5 reads in all.
+
+#### What a type change reaches
+
+Since 3.1 `put_type` (and `copy_type`, `write_preset_type`) tells, in its
+dry run, its applied response and its `validation_error` refusal alike,
+which assets the change reaches, so the caller can show it before saving:
+
+- `affected_count`: the live assets of the type; `affected_assets`: at most
+  100 of them (`affected_truncated: true` when there are more), those the
+  change breaks first, then by name. A response that writes nothing
+  (`no_change`) has neither.
+- Per asset: `asset_id`, `name`, `connection_id`, `gateway_id` (of its
+  connection), `collected` (it has a live connection; an asset without
+  one is reached but not judged),
+  - `datapoints` {`added`, `changed`, `removed`}: what changes in the list
+    the gateway collects for this asset, its own rows over the type's
+    (a datapoint whose change the asset's own row hides is not `changed`);
+  - `unchanged_by_own_rows`: datapoints the type changes but this asset's
+    own rows say otherwise, so nothing changes for it;
+  - `kept_by_own_rows`: datapoints the type drops that the asset keeps
+    through its own row (then only that row says how to read it; a warning
+    says so);
+  - `missing_params`: address parameters the asset's list needs after the
+    change and the asset does not set;
+  - `breaks`: datapoints the app's hook refuses on this asset after the
+    change and accepted before (what makes the call a refusal), and
+    `fails_already`: datapoints that failed before as well (warnings).
+
+A change that breaks an asset is refused as before (`validation_error`
+with `failing_assets`); the refusal carries `affected_assets` and
+`affected_count` too, so one dry run tells what the change reaches and
+what it would break.
 
 ### The validation hooks
 
@@ -495,9 +541,33 @@ datapoints:
   numbers and the `demo_value` text come back as numbers or booleans.
 - **Presets:** a type with `preset` set is shipped by the app. `put_type`
   and `delete_type` refuse it (`code: preset`), and no tool writes a type
-  with `preset`. To change one, a user copies it: the document from
-  `get_type` without `id`, `preset` and `preset_version`, under a new name,
-  written with `put_type` (a tool that makes the copy is planned).
+  with `preset`. To change one, a user copies it with `copy_type` (below)
+  and changes the copy.
+
+### Copying a type: `copy_type`
+
+Types do not derive from each other (decision D16): a type like another
+one is a copy of it. `copy_type` (3.1) reads the source type (by id or
+exact name) and writes its document as a new type under `name` (required,
+unique among live types) and, when given, `description` (else the
+source's). It goes through `put_type`'s checks, so everything is validated
+before anything is written, and `dry_run` shows the copy first. The copy:
+
+- has a new id and datapoint rows of its own under the **same datapoint
+  ids** (upper or mixed case included), with every column, the protocol
+  keys and the demo values; nothing is generated;
+- is independent of its source: a later change, or the deletion, of either
+  leaves the other as it is, and no asset moves to the copy (give machines
+  the copy with `update_asset asset_type_id`);
+- is never a preset: `preset` and `preset_version` are not written to the
+  copy (a type with `preset` set cannot be edited); the response names the
+  source, with its `preset` and `preset_version`, under `copied_from`.
+
+A copy of a type with many datapoints is one call, where the alternative
+(`get_type`, the document re-written without `id`, `put_type`) would make
+the caller repeat the whole document. Refusals: `invalid_name` (no name),
+`already_exists` (the name is taken), `not_found` (no such type, or it was
+deleted), and what `put_type` refuses.
 
 ### An asset's own datapoints
 
@@ -513,10 +583,30 @@ or a YAML text of such a list or of a `{defaults, datapoints}` mapping;
   datapoint **only this asset has** and needs a name.
 - `set_asset_datapoints` **merges** by default: an entry changes only the
   columns it names (protocol keys one by one; a protocol key set to null is
-  removed), `{id: x, deleted: true}` removes the asset's own row (a
-  type's datapoint itself cannot be removed from one asset). With
-  `replace: true` the list is the asset's whole set of own rows: each
-  entry's row is written whole and own rows not listed are deleted.
+  removed, a column set to null goes back to what the type says),
+  `{id: x, deleted: true}` removes the asset's own row (a type's datapoint
+  itself cannot be removed from one asset). With `replace: true` the list
+  is the asset's whole set of own rows: each entry's row is written whole
+  and own rows not listed are deleted.
+- **Resetting to the type:** removing the own row of a type's datapoint
+  (`{id: x, deleted: true}`) is the reset: the gateway's resolver skips a
+  deleted own row, so the asset collects the datapoint as the type says
+  (address, unit, demo values, and `change_detection` off). Removing the own
+  row of a datapoint the type does not have takes it out of the asset's
+  list. Since 3.1 a removed row is written with every datapoint column null
+  (and `deleted: true`): a column a row leaves out carries over from the
+  row before, so without the nulls a later partial write of the same key,
+  such as a board form that saves only the recording, would bring the
+  removed deviation back.
+- **`deviations`** in `get_asset` (3.1) say where the asset differs from
+  its type, one entry per own row: `id`, `kind` and `columns`. `kind` is
+  `overrides` (the row sets a column to something else than the type
+  says), `same_as_type` (it sets nothing that differs: a redundant row, or
+  only `change_detection`), `added` (a datapoint the type does not have) or
+  `own` (the asset has no type, its rows are its whole list). `columns`
+  holds, per column the row sets that differs from the type, `{type,
+  asset}`: what the type says (null when it says nothing) and what the
+  asset collects (`values` and `protocol` merged key by key).
 - There is no per-datapoint `enabled` (decision C3); pause the asset or the
   connection instead.
 
@@ -1269,8 +1359,21 @@ Semver is judged by the app- and agent-facing contract:
   the `register_asset_tools` / `register_config_tools` /
   `register_asset_model_tools` or validate/hook-function signature,
   tightening core-column validation so previously-valid writes reject, a
-  change to the datapoint id rule.
-- **MINOR** — new optional response fields, parameters, tools or topics.
+  change to the datapoint id rule that changes a generated id or refuses
+  an id that was accepted.
+- **MINOR** — new optional response fields, parameters, tools or topics,
+  and inputs accepted that were refused before (3.1: ids in upper or mixed
+  case given explicitly).
+
+**3.1.0** (minor, nothing 3.0.0 accepts is refused, no response field
+removed or renamed): `copy_type` on `app_asset_types.copy` (a default
+topic: an app that offers every registered topic declares it);
+`affected_assets` / `affected_count` / `affected_truncated` in `put_type`'s
+responses and refusals; `deviations` in `get_asset`; explicit datapoint ids
+in upper or mixed case (`EXPLICIT_DATAPOINT_ID_PATTERN`), with the case
+checks between a type and its assets' own rows; own rows removed with every
+datapoint column null. `put_type` reads its assets' own rows also without a
+`validate_datapoint` hook.
 - **PATCH** — hint/toast wording, suggestion quality, bug fixes.
 
 The `ironflock` SDK is **not** a dependency — the session handle is

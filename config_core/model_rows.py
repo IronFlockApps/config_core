@@ -61,6 +61,13 @@ _RESERVED_KEYS = frozenset(CORE_KEYS) | {
 # (a migrated datapoint keeps its old tag name) are accepted as they are.
 DATAPOINT_ID_PATTERN = r"^[a-z0-9_]{1,64}$"
 _DATAPOINT_ID_RE = re.compile(DATAPOINT_ID_PATTERN)
+# A new id a caller GIVES (an ``id:`` in a document or an entry) may also
+# carry upper-case letters (since 3.1), so a type can take over the old tag
+# names of migrated machines (SET_ACT_POSITION, rChamberTemp1) under which
+# their readings are stored. An id made from a name is always lower case
+# (DATAPOINT_ID_PATTERN). Ids are compared without regard to case.
+EXPLICIT_DATAPOINT_ID_PATTERN = r"^[A-Za-z0-9_]{1,64}$"
+_EXPLICIT_DATAPOINT_ID_RE = re.compile(EXPLICIT_DATAPOINT_ID_PATTERN)
 _ID_BASE_MAX = 48
 
 # Type labels: free text, one line.
@@ -87,7 +94,14 @@ def canonical_uuid(value):
 
 
 def is_new_datapoint_id(value):
+    """Whether ``value`` has the shape of an id made from a name."""
     return isinstance(value, str) and bool(_DATAPOINT_ID_RE.fullmatch(value))
+
+
+def is_explicit_datapoint_id(value):
+    """Whether ``value`` may be given as a new datapoint id (3.1: letters of
+    either case, digits and underscores, at most 64)."""
+    return isinstance(value, str) and bool(_EXPLICIT_DATAPOINT_ID_RE.fullmatch(value))
 
 
 _TRANSLITERATE = {"ä": "ae", "ö": "oe", "ü": "ue", "Ä": "Ae", "Ö": "Oe",

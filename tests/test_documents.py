@@ -118,9 +118,25 @@ def test_new_ids_follow_put_types_rule_and_never_reuse_a_taken_one_in_any_case()
     doc = parse_datapoint_document("- {id: pv_b1, name: x}", level="asset",
                                    known_ids=["PV_B1"])
     assert "only in case" in doc.problems[0]
-    # without known ids a migrated-looking id is a new id and must be well formed
+    # without known ids an id in upper case is a new id given explicitly:
+    # accepted since 3.1 (a type keeps a migrated machine's old tag name)
     doc = parse_datapoint_document("- {id: PV_B1, name: x}")
-    assert "a new id must match" in doc.problems[0]
+    assert doc.ok and doc.rows[0]["datapoint_id"] == "PV_B1", doc.problems
+    # ... but it must still be well formed: letters, digits, underscores
+    for bad in ("PV-B1", "PV.B1", "PV B1", "x" * 65):
+        doc = parse_datapoint_document(f"- {{id: '{bad}', name: x}}")
+        assert "a new id must match" in doc.problems[0], bad
+    # and two ids of one list never differ only in case, whichever comes first
+    doc = parse_datapoint_document("- {id: PV_B1, name: x}\n- {id: pv_b1, name: y}")
+    assert "only in case" in doc.problems[0], doc.problems
+    doc = parse_datapoint_document("- {id: pv_b1, name: x}\n- {id: Pv_B1, name: y}")
+    assert "only in case" in doc.problems[0], doc.problems
+    # an id made from a name stays lower case and avoids every given id in any case
+    doc = parse_datapoint_document("- {id: PV_B1, name: x}\n- {name: PV B1, address: '1'}")
+    assert doc.ok and [r["datapoint_id"] for r in doc.rows] == ["PV_B1", "pv_b1_2"]
+    # ... and an explicit id after it may not be its twin in another case
+    doc = parse_datapoint_document("- {name: PV B1, address: '1'}\n- {id: PV_B1, name: x}")
+    assert "only in case" in doc.problems[0], doc.problems
 
 
 def test_name_rules_per_level_and_deleted_entries():

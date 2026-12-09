@@ -90,9 +90,9 @@ TYPE_COLUMNS = ("name", "description")
 PRESET_COLUMNS = ("preset", "preset_version")
 ACTORS = ("agent", "board")
 # How a user starts from a preset type (or any type): a copy, not a type
-# derived from it. A tool that makes the copy is a later work package.
-COPY_HINT = ("Copy it: read it with get_type, leave out id, preset and preset_version, "
-             "give it a new name and write it with put_type.")
+# derived from it (copy_type).
+COPY_HINT = ("Copy it with copy_type under a new name (the copy is a type of its own, "
+             "with its own id and datapoint rows), then change the copy with put_type.")
 ACTOR_LABELS = {"agent": "AI assistant", "board": "A board form"}
 
 RESOLVED_RETURN_CAP = 500      # resolved rows in a get_asset response
@@ -561,9 +561,10 @@ def _failing_assets(failures):
     return listed[:FAILING_ASSETS_CAP]
 
 
-def _list_verdict(new, old, truncated, certain=True, what="this change"):
+def _list_verdict(new, old, truncated, certain=True, what="this change", **extra):
     """Reject on new failures (unless the rows read may be incomplete:
-    then they are warnings); return the warnings otherwise."""
+    then they are warnings); return the warnings otherwise. ``extra`` goes
+    into the refusal (put_type adds what the change reaches)."""
     warnings = []
     if new and certain:
         assets = {str(a.get("asset_id")) for a, _, _ in new}
@@ -575,7 +576,7 @@ def _list_verdict(new, old, truncated, certain=True, what="this change"):
                 "those assets (set_asset_datapoints), or move the assets to a "
                 "connection that fits. Problems that existed before are warnings "
                 "and do not block a change.",
-                failing_assets=_failing_assets(new))
+                failing_assets=_failing_assets(new), **extra)
     if new:
         warnings.append(
             f"{len(new)} datapoint(s) the assets collect would fail the app's check "
@@ -1140,7 +1141,8 @@ async def list_types(store, cfg, include_deleted=False):
         entries.append(entry)
     entries.sort(key=lambda e: (bool(e.get("deleted")), e.get("name") or ""))
     hint = ("Read a type as YAML with get_type; write one with put_type. Preset "
-            "types (preset set) are read-only - copy one to change it." if entries else
+            "types (preset set) are read-only - copy one (copy_type) to change it."
+            if entries else
             "No asset types yet - write one with put_type (dry_run first).")
     return _ok("ok", hint, count=len(entries), asset_types=entries)
 
@@ -1338,15 +1340,18 @@ async def _plan_type(store, cfg, snap, document, asset_type_id, actor, preset=No
     if removed:
         warnings += await _users_of_removed(snap, tid, removed)
     warnings += await _type_param_warnings(snap, tid, desired)
-    if any(table == TYPE_DATAPOINTS for table, _ in writes):
-        warnings += await _type_change_check(cfg, snap, tid, live_stored, desired,
-                                             live_existing)
+    reach = {"assets": [], "count": 0, "truncated": False}
+    if writes:
+        reach, reach_warnings = await _type_reach(
+            cfg, snap, tid, live_stored, desired, live_existing,
+            judge=any(table == TYPE_DATAPOINTS for table, _ in writes))
+        warnings += reach_warnings
     return {
         "id": tid, "created": live_existing is None, "existing": live_existing,
         "writes": writes, "type_changes": type_changes or {},
         "added": sorted(added), "changed": sorted(changed), "removed": removed,
         "unchanged": unchanged, "generated_ids": generated_ids,
-        "warnings": warnings, "name": name,
+        "warnings": warnings, "name": name, "reach": reach,
     }
 
 
@@ -1354,48 +1359,173 @@ async def _plan_type(store, cfg, snap, document, asset_type_id, actor, preset=No
 _datapoint_from_hook = row_from_hook
 
 
-async def _type_change_check(cfg, snap, tid, live_stored, desired, live_existing):
-    """A type changes while assets use it: check the datapoints whose row
-    the change alters, on every live asset of the type that has a live
-    connection, with its own rows over them, its address parameters and its
-    connection's driver. Reads: asset_instances and connections once, the
-    assets' own rows (one read per asset up to PER_ENTITY_READS, else one
-    read of the whole table). See _judge_lists for what is refused."""
-    if cfg.validate_datapoint is None:
-        return []
+def _reach_fields(reach):
+    """The response fields that say what a type change reaches."""
+    fields = {"affected_assets": reach["assets"], "affected_count": reach["count"]}
+    if reach["truncated"]:
+        fields["affected_truncated"] = True
+    return fields
+
+
+def _case_twins(ids, others):
+    """{id: other} for the ids of ``ids`` that differ from an id of
+    ``others`` only in case."""
+    folded = {}
+    for other in others:
+        folded.setdefault(str(other).casefold(), str(other))
+    twins = {}
+    for datapoint_id in ids:
+        other = folded.get(str(datapoint_id).casefold())
+        if other is not None and other != datapoint_id:
+            twins[datapoint_id] = other
+    return twins
+
+
+def _case_collisions(type_ids, own_by_asset):
+    """Problems and warnings for type datapoint ids that differ only in case
+    from an own row of an asset of the type: the gateway would collect both.
+    Refused for an id in upper or mixed case (only accepted since 3.1, so
+    nothing 3.0 accepted is refused); a warning for a lower-case one."""
+    problems, warnings = [], []
+    for asset, own_ids in own_by_asset:
+        for datapoint_id, other in sorted(_case_twins(type_ids, own_ids).items()):
+            text = (f"datapoint id {datapoint_id!r} of the type differs only in case from "
+                    f"the own datapoint {other!r} of asset {_asset_label(asset)}: "
+                    "the asset would collect both")
+            if mr.is_new_datapoint_id(datapoint_id):
+                warnings.append(text + f" - give the type the id {other!r} instead")
+            else:
+                problems.append(text)
+    return problems, warnings
+
+
+async def _type_users(snap, tid):
+    """[(asset, connection or None)] of the live assets of the type; the
+    connection only when it is live (nothing collects the asset otherwise)."""
     connections = None
     users = []
     for asset in _live(await snap.rows(ASSETS)):
-        if str(asset.get("asset_type_id")) != tid or mr.empty(asset.get("connection_id")):
+        if str(asset.get("asset_type_id")) != tid:
             continue
-        if connections is None:
-            connections = _index(await snap.rows(CONNECTIONS), "connection_id")
-        connection = connections.get(str(asset.get("connection_id")))
-        if connection is not None and not connection.get("deleted"):
-            users.append((asset, connection))
+        connection = None
+        if not mr.empty(asset.get("connection_id")):
+            if connections is None:
+                connections = _index(await snap.rows(CONNECTIONS), "connection_id")
+            connection = connections.get(str(asset.get("connection_id")))
+            if connection is not None and connection.get("deleted"):
+                connection = None
+        users.append((asset, connection))
+    return users
+
+
+async def _type_reach(cfg, snap, tid, live_stored, desired, live_existing, judge=True):
+    """What a type change reaches: every live asset of the type, with the
+    datapoints the change adds, changes and removes on it as the gateway
+    will collect them (its own rows over the type's), and which of them the
+    app's hook says it would break.
+
+    The datapoints whose row changes are judged on every asset that has a
+    live connection, with its own rows over them, its address parameters
+    and its connection's driver (see _judge_lists for what is refused); a
+    refusal carries the reach too. Reads: asset_instances and connections
+    once, the assets' own rows (one read per asset up to PER_ENTITY_READS,
+    else one read of the whole table). Returns (reach, warnings)."""
+    users = await _type_users(snap, tid)
+    reach = {"assets": [], "count": len(users), "truncated": False}
     if not users:
-        return []
+        return reach, []
     after = {dp_id: mr.merge_datapoint(None, row) for dp_id, row in desired.items()}
     # A type that was not live has no list its assets collect now.
     before = ({dp_id: mr.merge_datapoint(None, row) for dp_id, row in live_stored.items()}
               if live_existing is not None else {})
     changed = {dp_id for dp_id, row in after.items()
                if dp_id not in before or mr.row_diff(row, before[dp_id], mr.DATAPOINT_COLUMNS)}
-    if not changed:
-        return []
+    removed = sorted(set(before) - set(after))
     own, own_complete = await snap.rows_by(ASSET_DATAPOINTS, "asset_id",
                                            [a.get("asset_id") for a, _ in users])
-    cases = []
+    own_live = {str(a.get("asset_id")): {str(r.get("datapoint_id")): r
+                                          for r in _live(own.get(str(a.get("asset_id")), []))}
+                for a, _ in users}
+
+    # Ids new to the type that differ only in case from an asset's own row.
+    new_ids = [dp_id for dp_id in after if dp_id not in before]
+    problems, warnings = _case_collisions(
+        new_ids, [(a, own_live[str(a.get("asset_id"))]) for a, _ in users])
+    if problems:
+        _reject("invalid_value", problems,
+                "Give the type datapoint the asset's id exactly as stored, so the "
+                "asset's own row lies over it, or choose another id.",
+                **_reach_fields(reach))
+
+    failures_new, failures_old, truncated = [], [], False
+    if judge and changed and cfg.validate_datapoint is not None:
+        cases = []
+        for asset, connection in users:
+            if connection is None:
+                continue
+            mine = own_live[str(asset.get("asset_id"))]
+            plain, plain_connection = strip_platform(asset), strip_platform(connection)
+            items_after = _asset_list(after, mine)
+            cases.append(_list_case(
+                plain, plain_connection, {k: v for k, v in items_after.items() if k in changed},
+                plain, plain_connection, _asset_list(before, mine)))
+        failures_new, failures_old, truncated = await _judge_lists(cfg, cases)
+
+    breaks, fails_already = {}, {}
+    for asset, datapoint_id, _ in failures_new:
+        breaks.setdefault(str(asset.get("asset_id")), []).append(datapoint_id)
+    for asset, datapoint_id, _ in failures_old:
+        fails_already.setdefault(str(asset.get("asset_id")), []).append(datapoint_id)
+
+    entries = []
     for asset, connection in users:
-        own_live = {str(r.get("datapoint_id")): r
-                    for r in _live(own.get(str(asset.get("asset_id")), []))}
-        items_after = _asset_list(after, own_live)
-        plain, plain_connection = strip_platform(asset), strip_platform(connection)
-        cases.append(_list_case(
-            plain, plain_connection, {k: v for k, v in items_after.items() if k in changed},
-            plain, plain_connection, _asset_list(before, own_live)))
-    new, old, truncated = await _judge_lists(cfg, cases)
-    return _list_verdict(new, old, truncated, certain=own_complete, what="the type change")
+        aid = str(asset.get("asset_id"))
+        mine = own_live[aid]
+        seen = {"added": [], "changed": [], "removed": []}
+        hidden, kept = [], []
+        for dp_id in sorted(changed):
+            if dp_id not in before:
+                seen["added"].append(dp_id)
+            elif mr.row_diff(mr.merge_datapoint(after[dp_id], mine.get(dp_id)),
+                             mr.merge_datapoint(before[dp_id], mine.get(dp_id)),
+                             mr.DATAPOINT_COLUMNS):
+                seen["changed"].append(dp_id)
+            else:
+                hidden.append(dp_id)
+        for dp_id in removed:
+            (kept if dp_id in mine else seen["removed"]).append(dp_id)
+        params, _ = mr.parse_address_params(asset.get("address_params"))
+        params = params or {}
+        issues_after = mr.address_param_issues(_merged_list(after, mine), params)
+        issues_before = mr.address_param_issues(_merged_list(before, mine), params)
+        missing = sorted({name for dp_id, found in issues_after.items()
+                          for kind, name in found - issues_before.get(dp_id, set())
+                          if kind == "missing"})
+        entries.append({
+            "asset_id": asset.get("asset_id"),
+            "name": asset.get("name"),
+            "connection_id": asset.get("connection_id"),
+            "gateway_id": connection.get("gateway_id") if connection is not None else None,
+            "collected": connection is not None,
+            "datapoints": seen,
+            "unchanged_by_own_rows": hidden,
+            "kept_by_own_rows": kept,
+            "missing_params": missing,
+            "breaks": sorted(breaks.get(aid, [])),
+            "fails_already": sorted(fails_already.get(aid, [])),
+        })
+    entries.sort(key=lambda e: (not e["breaks"], str(e["name"] or "")))
+    reach["assets"] = entries[:FAILING_ASSETS_CAP]
+    reach["truncated"] = len(entries) > FAILING_ASSETS_CAP
+    for entry in entries:
+        if entry["kept_by_own_rows"]:
+            warnings.append(
+                f"asset {entry['name']!r} keeps {', '.join(entry['kept_by_own_rows'][:10])} "
+                "through its own row(s) after the type drops it: the row alone must "
+                "then say how to read it (remove the row to drop the datapoint there too)")
+    warnings += _list_verdict(failures_new, failures_old, truncated, certain=own_complete,
+                              what="the type change", **_reach_fields(reach))
+    return reach, warnings
 
 
 async def _users_of_removed(snap, tid, removed):
@@ -1442,6 +1572,8 @@ async def _put_type(store, cfg, document, asset_type_id, expected_tsp, dry_run,
     }
     if plan["generated_ids"]:
         report["generated_ids"] = plan["generated_ids"]
+    if plan["writes"]:
+        report.update(_reach_fields(plan["reach"]))
     if not plan["writes"]:
         return _finish(_ok("no_change", "The type already says exactly this - nothing "
                            "was written.", changed=False, **report),
@@ -1471,6 +1603,52 @@ async def put_type(store, cfg, document=None, asset_type_id=None, expected_tsp=N
     actor = _actor(configured_by)
     return await _put_type(store, cfg, document, asset_type_id, expected_tsp,
                            dry_run, actor)
+
+
+@_guarded
+async def copy_type(store, cfg, asset_type_id=None, name=None, description=None,
+                    dry_run=False, configured_by=None):
+    """A new type with the datapoints of another one (D16: a type like
+    another is a copy, not derived from it). The source is read and its
+    document written as a new type, through the same checks as put_type:
+    everything is validated before anything is written. The copy has its own
+    id and its own datapoint rows under the same datapoint ids; changing
+    either type later leaves the other as it is. A preset's name and version
+    are not carried over (a type with ``preset`` set is read-only); the
+    response names them under ``copied_from``."""
+    dry_run = _bool_param(dry_run, "dry_run")
+    actor = _actor(configured_by)
+    snap = _Snapshot(store)
+    source = _find(await snap.rows(ASSET_TYPES), "asset_type_id", asset_type_id,
+                   "asset type", "list_types")
+    sid = str(source.get("asset_type_id"))
+    if source.get("deleted"):
+        _reject("not_found", [f"type {source.get('name')!r} was deleted"],
+                "Copy a live type (list_types), or revive this one with put_type and "
+                "its previous document.")
+    if not isinstance(name, str) or not name.strip():
+        _reject("invalid_name", ["the copy needs a name of its own"],
+                "Pass name: type names are unique among the project's types.")
+    if description is not None and not isinstance(description, str):
+        description = str(description)
+    document = _type_document(source, await snap.rows(TYPE_DATAPOINTS, asset_type_id=sid))
+    for key in ("id",) + PRESET_COLUMNS:
+        document.pop(key, None)
+    document["name"] = name.strip()
+    if description is not None:
+        if description.strip():
+            document["description"] = description
+        else:
+            document.pop("description", None)
+    response = await _put_type(store, cfg, document, None, None, dry_run, actor)
+    if response.get("ok"):
+        response["copied_from"] = {c: source.get(c) for c in
+                                   ("asset_type_id", "name", "preset", "preset_version")}
+        if response.get("status") == "applied" and response.get("verified"):
+            response["hint"] = ("Copied. The copy is a type of its own: change it with "
+                                "get_type and put_type, and give machines the copy with "
+                                "update_asset asset_type_id.")
+    return response
 
 
 @_guarded
@@ -1743,9 +1921,14 @@ async def _plan_asset_datapoints(store, cfg, snap, asset, connection, type_row,
         payload.update(asset_id=asset_id, datapoint_id=dp_id)
         writes.append((ASSET_DATAPOINTS, _stamp(payload, actor)))
         (changed if current is not None else added).append(dp_id)
+    # A removed own row is written with every datapoint column null: a
+    # column a row leaves out carries over from the row before, so a later
+    # partial write of the same key (a board form saving the recording)
+    # would otherwise bring the removed deviation back.
     for dp_id in deletions:
-        writes.append((ASSET_DATAPOINTS, _stamp({"asset_id": asset_id, "datapoint_id": dp_id},
-                                                actor, deleted=True)))
+        writes.append((ASSET_DATAPOINTS, _stamp(
+            {"asset_id": asset_id, "datapoint_id": dp_id, **dict.fromkeys(columns)},
+            actor, deleted=True)))
     report = {"added": sorted(added), "changed": sorted(changed),
               "removed": sorted(deletions), "unchanged": unchanged}
     if generated_ids:
@@ -1950,6 +2133,7 @@ async def get_asset(store, cfg, asset_id=None):
         checks.append(f"its connection {row.get('connection_id')} does not exist")
     response = {
         "found": True,
+        "deviations": _deviations(type_row, type_dps, own_live),
         "asset": strip_platform(row),
         "connection": ({k: connection.get(k) for k in
                         ("connection_id", "name", "gateway_id", "enabled", "demo_mode",
@@ -1983,6 +2167,55 @@ async def get_asset(store, cfg, asset_id=None):
         hint += (f" It is collected by gateway {connection.get('gateway_id')}: change "
                  "it through that gateway's tools.")
     return _finish(_ok("ok", hint, **response), warnings=warnings)
+
+
+def _shown(column, value):
+    """A column's value as an entry shows it (numbers as numbers, JSON as
+    an object), None for an empty one."""
+    if mr.empty(value):
+        return None
+    if column in mr.NUMBER_COLUMNS:
+        return mr._number_from(value)
+    if column == "demo_value":
+        return mr.demo_value_from(value)
+    if column in mr.JSON_COLUMNS:
+        return mr.json_object(value) or value
+    return value
+
+
+def _deviations(type_row, type_dps, own_live):
+    """Where the asset differs from its type, one entry per own row:
+    ``kind`` "overrides" (it sets a column to something else than the type
+    says), "same_as_type" (it sets nothing that differs: a redundant row, or
+    only change_detection), "added" (a datapoint the type does not have) or
+    "own" (the asset has no type: its rows are its whole list), and
+    ``columns``, per column the row sets and that differs from the type,
+    ``{"type": ..., "asset": ...}``: what the type says and what the asset
+    collects (``values`` and ``protocol`` merged key by key, as the gateway
+    merges them)."""
+    typed = type_row is not None and not type_row.get("deleted")
+    entries = []
+    for own in own_live:
+        dp_id = str(own.get("datapoint_id"))
+        base = type_dps.get(dp_id) if typed else None
+        merged = mr.merge_datapoint(base, own)
+        columns = {}
+        for column in mr.DATAPOINT_COLUMNS:
+            if mr.empty(own.get(column)):
+                continue
+            theirs = (base or {}).get(column)
+            if base is not None and mr.same_value(column, merged.get(column), theirs):
+                continue
+            columns[column] = {"type": _shown(column, theirs),
+                               "asset": _shown(column, merged.get(column))}
+        if not typed:
+            kind = "own"
+        elif base is None:
+            kind = "added"
+        else:
+            kind = "overrides" if columns else "same_as_type"
+        entries.append({"id": dp_id, "kind": kind, "columns": columns})
+    return entries
 
 
 def _require_local(store, connection, noun_name):
@@ -2038,6 +2271,13 @@ async def _asset_change_check(cfg, snap, existing, row, connection, type_row, co
     before = strip_platform(existing)
     after = {**before, **row, "asset_id": aid}
     warnings = []
+    if "asset_type_id" in changed:
+        problems, twins = _case_collisions(list(type_after), [(after, own_live)])
+        if problems:
+            _reject("invalid_value", problems,
+                    "Give the type datapoint the asset's id exactly as stored, or change "
+                    "the asset's own rows (set_asset_datapoints) before it gets the type.")
+        warnings += twins
     if set(changed) & {"asset_type_id", "address_params"}:
         warnings += _check_params(after, type_after, own_live,
                                   before=(before, type_before, own_live))
@@ -2308,6 +2548,8 @@ _OPERATIONS = {
                             "configured_by"), True),
     "delete_type": (delete_type, ("asset_type_id", "expected_tsp", "dry_run",
                                   "configured_by"), True),
+    "copy_type": (copy_type, ("asset_type_id", "name", "description", "dry_run",
+                              "configured_by"), True),
     "list_assets": (list_assets, ("connection_id", "asset_type_id", "include_deleted"), False),
     "get_asset": (get_asset, ("asset_id",), False),
     "create_asset": (create_asset, ("fields", "asset_id", "datapoints", "defaults",

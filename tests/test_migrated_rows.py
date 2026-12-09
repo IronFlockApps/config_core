@@ -234,7 +234,7 @@ async def test_types_with_old_ids_round_trip_and_presets_keep_them():
                                        device_key=DEVICE_KEY)
     assert response["status"] == "applied", response
     assert response["datapoints"]["added"] == ["mode"]
-    preset["datapoints"].append({"id": "NewTag", "name": "New"})
+    preset["datapoints"].append({"id": "New-Tag", "name": "New"})
     response = await write_preset_type(fake, preset, preset="PackML", preset_version="3",
                                        device_key=DEVICE_KEY)
     assert response["code"] == "invalid_value"      # a NEW id still follows the rule

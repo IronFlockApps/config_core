@@ -262,7 +262,12 @@ async def test_without_a_hook_nothing_more_is_read():
     fake.calls.clear()
     response = check(await h["put_type"](document=got["yaml"].replace("DBW0", "DBW4")))
     assert response["status"] == "applied"
-    assert ("getHistory", "asset_datapoints") not in fake.calls
+    # put_type reads the assets' own rows for what the change reaches (3.1),
+    # in one read of the table for 12 assets; nothing is judged
+    assert fake.calls.count(("getHistory", "asset_datapoints")) == 1
+    assert response["affected_count"] == 12
+    assert all(a["breaks"] == [] and a["fails_already"] == []
+               for a in response["affected_assets"])
     response = check(await h["update_connection"](connection_id=s7,
                                                   changes={"driver": "modbus"}))
     assert response["status"] == "applied"

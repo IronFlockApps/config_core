@@ -65,6 +65,7 @@ MODEL_TOPICS = {
     "get_type": "app_asset_types.get",
     "put_type": "app_asset_types.put",
     "delete_type": "app_asset_types.delete",
+    "copy_type": "app_asset_types.copy",
     "list_assets": "app_asset_instances.list",
     "get_asset": "app_asset_instances.get",
     "create_asset": "app_asset_instances.create",

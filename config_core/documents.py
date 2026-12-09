@@ -227,18 +227,19 @@ def assign_datapoint_ids(parsed, level, pools=(), accepted=(), named_elsewhere=(
       name (a type: its own rows; an asset: its own rows, its type's, the
       discovered ones). Their ids are taken.
     - ``accepted``: ids accepted as they are although they do not match
-      ``DATAPOINT_ID_PATTERN`` (the pools' ids, and stored rows that were
+      ``EXPLICIT_DATAPOINT_ID_PATTERN`` (the pools' ids, and stored rows that were
       deleted), e.g. a migrated datapoint's old tag name.
     - ``named_elsewhere``: ids whose name comes from another row (the
       type's, on an asset), so the entry may leave the name out.
 
     The rules: an entry without an id that names exactly one datapoint of a
     pool is that datapoint; otherwise its id is made from the name
-    (``datapoint_id_from_name``), never one that is taken in any case. An
-    explicit id that is not accepted must match ``DATAPOINT_ID_PATTERN``
-    and may not differ only in case from an existing one. An id is given
-    once. A type datapoint without a name is named by its id; an asset's
-    datapoint that only the asset has needs a name.
+    (``datapoint_id_from_name``, lower case), never one that is taken in any
+    case. An explicit id that is not accepted must match
+    ``EXPLICIT_DATAPOINT_ID_PATTERN`` (upper case allowed since 3.1) and may
+    not differ only in case from an existing one or from another id of the
+    same list. An id is given once. A type datapoint without a name is named
+    by its id; an asset's datapoint that only the asset has needs a name.
     """
     known = set()
     for pool in pools:
@@ -249,9 +250,15 @@ def assign_datapoint_ids(parsed, level, pools=(), accepted=(), named_elsewhere=(
         folded.setdefault(datapoint_id.casefold(), datapoint_id)
     names = [_names(pool) for pool in pools]
     used, generated, assigned, problems = set(), {}, [], []
+    # The new ids of this list so far (made or explicit, not accepted ones),
+    # by their case-folded form: two new ids that differ only in case would be
+    # two datapoints that read alike. Accepted ids stay out, so nothing 3.0
+    # accepted is refused (its new ids were all lower case).
+    used_folded = {}
     for result in parsed:
         columns, datapoint_id, label = result["columns"], result["id"], result["label"]
         name_value = str(columns.get("name") or "").strip()
+        new_id = datapoint_id is None or datapoint_id not in accepted
         if datapoint_id is None:
             if not name_value:
                 problems.append(f"datapoint {label}: needs a name (or an id)")
@@ -265,9 +272,10 @@ def assign_datapoint_ids(parsed, level, pools=(), accepted=(), named_elsewhere=(
                 datapoint_id = mr.datapoint_id_from_name(name_value, known | used)
                 generated[name_value] = datapoint_id
         elif datapoint_id not in accepted:
-            if not mr.is_new_datapoint_id(datapoint_id):
+            if not mr.is_explicit_datapoint_id(datapoint_id):
                 problems.append(f"datapoint id {datapoint_id!r} is invalid: a new id must "
-                                f"match {mr.DATAPOINT_ID_PATTERN}")
+                                f"match {mr.EXPLICIT_DATAPOINT_ID_PATTERN} (letters, "
+                                "digits and underscores)")
                 continue
             existing = folded.get(datapoint_id.casefold())
             if existing is not None:
@@ -276,10 +284,18 @@ def assign_datapoint_ids(parsed, level, pools=(), accepted=(), named_elsewhere=(
                     f"{existing!r} only in case - give {existing!r} to change that "
                     "datapoint, or choose another id")
                 continue
+            twin = used_folded.get(datapoint_id.casefold())
+            if twin is not None and twin != datapoint_id:
+                problems.append(
+                    f"datapoint id {datapoint_id!r} differs from {twin!r} in the same "
+                    "list only in case - ids are compared without regard to case")
+                continue
         if datapoint_id in used:
             problems.append(f"datapoint id {datapoint_id!r} is given twice")
             continue
         used.add(datapoint_id)
+        if new_id:
+            used_folded.setdefault(datapoint_id.casefold(), datapoint_id)
         if not result["deleted"] and mr.empty(columns.get("name")) \
                 and datapoint_id not in named_elsewhere:
             if level == "type":

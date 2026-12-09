@@ -31,6 +31,7 @@ from .handlers import (
 )
 from .model_rows import (
     DATAPOINT_ID_PATTERN,
+    EXPLICIT_DATAPOINT_ID_PATTERN,
     datapoint_id_from_name,
 )
 from .register import (
@@ -50,6 +51,7 @@ __all__ = [
     "__version__",
     "ASSET_NAME_PATTERN",
     "DATAPOINT_ID_PATTERN",
+    "EXPLICIT_DATAPOINT_ID_PATTERN",
     "DEFAULT_TOPICS",
     "MODEL_TOPICS",
     "RECOMMENDED_PROMPT_GUIDANCE",
