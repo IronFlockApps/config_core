@@ -55,7 +55,7 @@ the agent in the app's ai-template so it inspects `error-logs`,
 
 ```
 ironflock>=1.6.0
-ironflock-config-core @ git+https://github.com/RecordEvolutionApps/config_core.git@v3.1.0
+ironflock-config-core @ git+https://github.com/RecordEvolutionApps/config_core.git@v3.2.0
 ```
 
 In the app's `ProtocolAdapter.start_background(collector)` — the seam where
@@ -289,13 +289,13 @@ everything, write nothing, return `would_write`) and `configured_by`.
 | `create_connection` | `app_connections.create` | `fields`, `connection_id`?, `dry_run` | `connection_id`, `applied` |
 | `update_connection` | `app_connections.update` | `connection_id`, `changes`, `expected_tsp`, `dry_run` | `changed_fields`, `previous` |
 | `delete_connection` | `app_connections.delete` | `connection_id`, `expected_tsp`, `dry_run` | `previous` |
-| `list_types` | `app_asset_types.list` | `include_deleted` | `asset_types` (with `datapoint_count`, `asset_count`) |
-| `get_type` | `app_asset_types.get` | `asset_type_id` | `yaml` (the document), `asset_type`, `used_by`, `_meta` |
+| `list_types` | `app_asset_types.list` | `include_deleted` | `asset_types` (with `datapoint_count`, `asset_count`; 3.2: `preset_type`, `preset_installed_version`, `preset_outdated`, see [Presets and their copies](#presets-and-their-copies)) |
+| `get_type` | `app_asset_types.get` | `asset_type_id` | `yaml` (the document), `asset_type`, `used_by`, `_meta`; 3.2: `preset_type`, and on a copy of a preset `preset_installed_version`, `preset_outdated`, `preset_types` |
 | `put_type` | `app_asset_types.put` | `document`, `asset_type_id`?, `expected_tsp`, `dry_run` | `asset_type_id`, `created`, `type_changes`, `datapoints` {`added`, `changed`, `removed`, `unchanged`}, `generated_ids`, `affected_assets`, `affected_count` (3.1, see [What a type change reaches](#what-a-type-change-reaches)) |
-| `copy_type` (3.1) | `app_asset_types.copy` | `asset_type_id`, `name`, `description`?, `dry_run` | as `put_type`, plus `copied_from` {`asset_type_id`, `name`, `preset`, `preset_version`} |
+| `copy_type` (3.1) | `app_asset_types.copy` | `asset_type_id`, `name`, `description`?, `dry_run` | as `put_type`, plus `copied_from` {`asset_type_id`, `name`, `preset`, `preset_version`}; since 3.2 the copy of a preset records `preset` and `preset_version` |
 | `delete_type` | `app_asset_types.delete` | `asset_type_id`, `expected_tsp`, `dry_run` | `previous_yaml` |
 | `list_assets` | `app_asset_instances.list` | `connection_id`, `asset_type_id`, `include_deleted` | `assets` (with `connection_name`, `gateway_id`, `type_name`, `live_status`) |
-| `get_asset` | `app_asset_instances.get` | `asset_id` | `asset`, `connection`, `asset_type`, `own_datapoints`, `deviations` (3.1, see [An asset's own datapoints](#an-assets-own-datapoints)), `resolved_datapoints` (at most 500; `resolved_count`), `live_status`, `checks`, `_meta` |
+| `get_asset` | `app_asset_instances.get` | `asset_id` | `asset`, `connection`, `asset_type` (3.2: with `preset_type`, `preset_installed_version`, `preset_outdated`), `own_datapoints`, `deviations` (3.1, see [An asset's own datapoints](#an-assets-own-datapoints)), `resolved_datapoints` (at most 500; `resolved_count`), `live_status`, `checks`, `_meta` |
 | `create_asset` | `app_asset_instances.create` | `fields`, `asset_id`?, `datapoints`, `defaults`, `dry_run` | `asset_id`, `applied`, `datapoints` |
 | `update_asset` | `app_asset_instances.update` | `asset_id`, `changes`, `expected_tsp`, `dry_run` | `changed_fields`, `previous` |
 | `set_asset_datapoints` | `app_asset_instances.set_datapoints` | `asset_id`, `datapoints`, `defaults`, `replace`, `dry_run` | `datapoints` {`added`, `changed`, `removed`, `unchanged`, `generated_ids`} |
@@ -539,10 +539,13 @@ datapoints:
   given as `defaults`.
 - **Reading:** datapoints are sorted by id; empty columns are left out;
   numbers and the `demo_value` text come back as numbers or booleans.
-- **Presets:** a type with `preset` set is shipped by the app. `put_type`
-  and `delete_type` refuse it (`code: preset`), and no tool writes a type
-  with `preset`. To change one, a user copies it with `copy_type` (below)
-  and changes the copy.
+- **Presets:** a preset's own type (`preset` set, written by the app's
+  preset loader, see [Presets and their copies](#presets-and-their-copies))
+  cannot be changed: `put_type` and `delete_type` refuse it (`code:
+  preset`). To change one, a user copies it with `copy_type` (below) and
+  changes the copy. A copy's document names the preset it was made from
+  (`preset`, `preset_version`): written back as read, or left out, the
+  copy keeps them; `put_type` never sets or changes them (`code: preset`).
 
 ### Copying a type: `copy_type`
 
@@ -559,9 +562,13 @@ before anything is written, and `dry_run` shows the copy first. The copy:
 - is independent of its source: a later change, or the deletion, of either
   leaves the other as it is, and no asset moves to the copy (give machines
   the copy with `update_asset asset_type_id`);
-- is never a preset: `preset` and `preset_version` are not written to the
-  copy (a type with `preset` set cannot be edited); the response names the
-  source, with its `preset` and `preset_version`, under `copied_from`.
+- records the preset it comes from (3.2, decision D16): the copy of a
+  preset's type, or of a copy of one, gets the source's `preset` and
+  `preset_version`. Written by a user (`configured_by` agent or board), it
+  is not a preset type and changes like any other; a newer version of the
+  preset never changes it. The response names the source under
+  `copied_from`. (3.1 wrote neither column on a copy; such copies stay
+  types without a preset.)
 
 A copy of a type with many datapoints is one call, where the alternative
 (`get_type`, the document re-written without `id`, `put_type`) would make
@@ -624,11 +631,58 @@ or a YAML text of such a list or of a `{defaults, datapoints}` mapping;
   with the same `asset_id`.
 - Deleting something already deleted is `no_change`.
 
-### Preset types: `write_preset_type`
+### Presets and their copies
 
-Who writes preset rows into a project is open until Phase 5 (decision
-C9/D13). Until then the seam is a function for the app's own code, not a
-tool:
+An industry preset (PackML, EUROMAP 77) is a bundle of types an app ships,
+with ids fixed by the preset and the same on every installation (decision
+D5). Two kinds of type rows carry `preset` and `preset_version`; which one
+a row is, its `configured_by` says (no column of its own, so the tables of
+collector_core 5 stay as they are):
+
+| Row | `preset`, `preset_version` | `configured_by` | The tools |
+|---|---|---|---|
+| **A preset's own type**, loaded by the app | the preset and the version loaded | `preset` (anything but `agent` and `board`) | read it; `put_type` and `delete_type` refuse it (`code: preset`) |
+| **A copy of a preset**, made with `copy_type` | the preset and the version it was **made from** | `agent` or `board` | like any user type |
+
+`config_core.model_rows.is_preset_row(row)` and `is_preset_copy(row)` are
+the rule. Rows written by 3.0 and 3.1 fit it: their loader wrote preset
+rows with `configured_by: preset` (or another label the app chose), and
+their `copy_type` wrote no `preset` on a copy.
+
+**What the tools tell** (3.2), on every type row with `preset` set:
+
+| Field | Where | Meaning |
+|---|---|---|
+| `preset_type` | `list_types` entries, `get_type`, `get_asset`'s `asset_type` | `true`: a preset's own type, read-only; `false`: a user's copy |
+| `preset_installed_version` | the same, on a copy | the newest version of that preset among its own live types in this project; `null` when none is installed |
+| `preset_outdated` | the same, on a copy | `true` when `preset_installed_version` is newer than the copy's `preset_version` |
+| `preset_types` | `get_type` of a copy | the preset's own live types (`asset_type_id`, `name`, `preset_version`), to compare the copy with |
+
+```json
+{"asset_type_id": "6f1c…", "name": "Line 2 unit", "preset": "PackML",
+ "preset_version": "3.0", "configured_by": "agent", "datapoint_count": 12,
+ "asset_count": 4, "preset_type": false, "preset_installed_version": "3.1",
+ "preset_outdated": true}
+```
+
+No tool changes a copy because its preset has a newer version. What a user
+does about an outdated copy is their choice; the assistant may offer to
+compare it with the preset's type and take changes over with `put_type`
+(the copy keeps the version it was made from), or make a new copy.
+
+Versions are compared part by part (`compare_versions`): numbers as
+numbers (`1.10` is newer than `1.9`), other text as text, a leading `v`
+ignored, a missing part as 0 (`1` is `1.0`), text after a number a
+pre-release (`1.0rc1` is older than `1.0`). Plain dotted numbers are the
+safe choice for a preset's versions.
+
+#### Loading a preset: `write_preset_type`
+
+Who loads preset rows into a project, the gateway at its start or the
+assistant on request, is open until WP-5.2 (decisions C9 and D13). The
+seam is a plain function for the app's own code, not a registered tool, so
+either can call it: a gateway at its start, or a tool handler the app
+wraps around it.
 
 ```python
 from config_core import write_preset_type
@@ -640,13 +694,48 @@ result = await write_preset_type(
 )
 ```
 
-It writes the document like `put_type`, with `preset` and `preset_version`
-on the type row: the fixed `id` may be any text without spaces, the type's
-datapoint list is replaced (a newer version updates the same type, the same
-version again writes nothing), a user type with the same id is refused, and
-a name already in use is only a warning. Rows carry `configured_by:
-"preset"` unless told otherwise. It returns the `put_type` response and
-never raises.
+One call loads one type of the preset. It writes the document like
+`put_type` (the fixed `id` may be any text without spaces; a name already
+in use is only a warning), with `preset` and `preset_version` on the type
+row, and compares the version with the stored row of that id:
+
+- **Not there yet:** the type is created.
+- **The same version:** only what differs from the stored rows is written,
+  normally nothing (`no_change`). A difference (a load that stopped
+  midway, or a document changed without a new version) is written again,
+  with a warning.
+- **A newer version:** the preset's rows are replaced: changed and added
+  datapoints are written, a datapoint the version drops gets a `deleted`
+  row, and the type row with the new version comes **last**. Assets that
+  use the preset's type directly follow it; the response says which
+  (`affected_assets`, `affected_count`, as `put_type`), and a version that
+  would break one of them is refused like a type change (`validation_error`
+  with `failing_assets` and the reach), nothing written.
+- **An older version:** ignored, nothing written: `status: no_change`,
+  `older_version: true`, `stored_preset_version`. A gateway still on an
+  older release of the app must not take the project back (D7). Right
+  before writing, the loader reads the type row again, so a newer version
+  another loader wrote meanwhile also wins.
+
+**A load that fails midway** stops at the failed row (`status: failed`,
+`written`, `not_written`). Because the version is written last, the stored
+version is still the old one: the next load of the new version sees it as
+newer and writes exactly what is missing. Until then the preset's type has
+some rows of each version. A first load that stopped before its type row
+left datapoint rows without a type; the next load reads them too, and
+deletes those its version does not have.
+
+The response is `put_type`'s, plus `preset`, `preset_version`,
+`stored_preset_version` (what the project had before; `null` when the type
+was new) and `outdated_copies` (the live copies of the preset made from an
+older version than the one loaded: `asset_type_id`, `name`,
+`preset_version`; they stay as they are). A copy's id is refused (`code:
+preset`); copies are never touched. Rows carry `configured_by: "preset"`,
+or the label the caller passes; `agent` and `board`, which mark a user's
+rows, are written as `preset` with a warning. It never raises.
+
+A preset type the app no longer ships is not removed by loading the
+others: one call knows one type.
 
 ### Checking a document without a store: `parse_datapoint_document`
 
@@ -678,8 +767,9 @@ rule, the defaults, the name rule per level and the hook (with the
 `context` of `datapoint_context(...)`, `merged` being the row itself) are
 the tools'. What it cannot know without a store: the datapoints that exist
 (pass `known_ids`), names taken by other types, and the
-assets of a type. `preset` keys are a warning (only `write_preset_type`
-writes them). Never raises for a bad document.
+assets of a type. `preset` keys are a warning (`write_preset_type` and
+`copy_type` write them; `put_type` keeps a copy's as they are). Never
+raises for a bad document.
 
 ### Rows the migration wrote
 
@@ -1364,6 +1454,23 @@ Semver is judged by the app- and agent-facing contract:
 - **MINOR** — new optional response fields, parameters, tools or topics,
   and inputs accepted that were refused before (3.1: ids in upper or mixed
   case given explicitly).
+
+**3.2.0** (minor, nothing 3.1.0 accepts is refused, no response field
+removed or renamed): preset types and their copies (see [Presets and their
+copies](#presets-and-their-copies)). `copy_type` records the preset's
+`preset` and `preset_version` on a copy, which stays a type users change
+(a preset's own type is one with `preset` set that `agent` or `board` did
+not write); `put_type` accepts a copy's `preset` and `preset_version`
+written back unchanged, and `delete_type` deletes a copy. `list_types`,
+`get_type` and `get_asset`'s `asset_type` gain `preset_type`,
+`preset_installed_version` and `preset_outdated`, `get_type` of a copy
+`preset_types`. `write_preset_type` ignores an older version than the
+stored one (`no_change`, `older_version`), writes the type row last,
+reads a preset's datapoint rows also without a type row, writes `agent` or
+`board` as `configured_by: preset`, and adds `preset`, `preset_version`,
+`stored_preset_version` and `outdated_copies` to its response; a failed
+write of it no longer raises. `compare_versions`, `is_preset_row` and
+`is_preset_copy` in `model_rows`.
 
 **3.1.0** (minor, nothing 3.0.0 accepts is refused, no response field
 removed or renamed): `copy_type` on `app_asset_types.copy` (a default

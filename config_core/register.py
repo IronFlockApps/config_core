@@ -306,17 +306,23 @@ async def register_asset_model_tools(ironflock, *, connection_columns=(),
 async def write_preset_type(ironflock, document, *, preset, preset_version,
                             validate_datapoint=None, dry_run=False,
                             configured_by="preset", device_key=None):
-    """Write one preset type -- the seam for the app's OWN code; the RPC
-    tools refuse to write or change preset rows.
+    """Load one type of a preset -- the seam for the app's OWN code (a
+    gateway at its start, or a tool handler the app wraps around it); the
+    RPC tools refuse to write or change a preset's own rows.
 
     ``document`` is a type document (YAML text or a dict) with the type's
     fixed ``id`` (any text without spaces, not necessarily a UUID). The type
-    row gets ``preset`` and ``preset_version``; its datapoint list is
-    replaced like put_type does, so loading a newer version of a preset
-    updates the same type, and writing the same version again writes
-    nothing. A user type with the same id is refused. Rows are stamped
-    ``configured_by`` (default "preset"). Returns the put_type response
-    dict; never raises."""
+    row gets ``preset`` and ``preset_version``. The same version again
+    writes only what differs (normally nothing); a newer version replaces
+    the datapoint rows and writes the type row, which carries the version,
+    last, so a load that stops midway is completed by the next one; an
+    older version than the stored one is ignored (``no_change``,
+    ``older_version: true``). A user's type or copy with the same id is
+    refused, and copies of the preset are never touched. Rows are stamped
+    ``configured_by`` (default "preset"; "agent" and "board", which mark a
+    user's rows, are written as "preset"). Returns the put_type response
+    with ``preset``, ``preset_version``, ``stored_preset_version`` and
+    ``outdated_copies``; never raises."""
     device_key_int = await _device_key(ironflock, device_key, notify=False)
     if device_key_int is None:
         return {"ok": False, "status": "failed", "code": "internal_error",

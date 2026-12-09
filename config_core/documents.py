@@ -160,8 +160,9 @@ def read_document(document, level=None, defaults=None):
                 header["description"] = description if isinstance(description, str) \
                     else str(description)
             if not mr.empty(parsed.get("preset")) or not mr.empty(parsed.get("preset_version")):
-                warnings.append("preset and preset_version are written by the app only "
-                                "(write_preset_type); put_type refuses them")
+                warnings.append("preset and preset_version are written by the app "
+                                "(write_preset_type) and by copy_type on a copy; put_type "
+                                "keeps a copy's as they are and refuses any other")
         if parsed.get("defaults") is not None and defaults is not None:
             problems.append("defaults is given twice")
         if defaults is None:

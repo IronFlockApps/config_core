@@ -152,6 +152,53 @@ def empty(value):
     return False
 
 
+# --------------------------------------------------------------- presets
+
+# The writers whose rows are a user's: a type row with ``preset`` set that
+# one of them wrote is a user's copy of a preset (copy_type); any other
+# writer ("preset", the default of write_preset_type) marks the preset's own,
+# read-only row.
+USER_WRITERS = ("agent", "board")
+
+
+def is_preset_row(row):
+    """Whether a type row is a preset's own, shipped and read-only row:
+    ``preset`` set and written by the preset loader, not by a user. A row
+    with ``preset`` set that a user wrote (``configured_by`` agent or
+    board) is a copy that records the preset it was made from."""
+    if row is None or empty(row.get("preset")):
+        return False
+    return row.get("configured_by") not in USER_WRITERS
+
+
+def is_preset_copy(row):
+    """Whether a type row is a user's copy of a preset type."""
+    return row is not None and not empty(row.get("preset")) and not is_preset_row(row)
+
+
+def _version_parts(version):
+    text = str(version if version is not None else "").strip().lower()
+    if text[:1] == "v" and text[1:2].isdigit():
+        text = text[1:]
+    return [(1, int(p), "") if p.isdigit() else (0, 0, p)
+            for p in re.findall(r"\d+|[a-z]+", text)]
+
+
+def compare_versions(a, b):
+    """-1, 0 or 1: preset version ``a`` older than, the same as or newer
+    than ``b``. Compared part by part (``1.10`` > ``1.9``): numbers as
+    numbers, other text as text, a leading ``v`` ignored; a missing part
+    counts as 0 (``1`` == ``1.0``), and text after a number is a
+    pre-release (``1.0rc1`` < ``1.0``)."""
+    pa, pb = _version_parts(a), _version_parts(b)
+    filler = (1, 0, "")
+    for x, y in zip(pa + [filler] * (len(pb) - len(pa)),
+                    pb + [filler] * (len(pa) - len(pb))):
+        if x != y:
+            return -1 if x < y else 1
+    return 0
+
+
 def json_object(value):
     """A JSON column as a dict (object or JSON text), None otherwise."""
     if isinstance(value, dict):

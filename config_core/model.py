@@ -621,7 +621,7 @@ async def _apply(store, actor, writes, what, user_what):
             await store.notify(
                 f"{what} failed: {err}", level="warn",
                 user_message=(
-                    f"{ACTOR_LABELS[actor]} could not {user_what} - platform "
+                    f"{ACTOR_LABELS.get(actor, 'The app')} could not {user_what} - platform "
                     "connection problem."
                 ),
             )
@@ -1117,6 +1117,59 @@ def _type_document(type_row, dp_rows):
     return document
 
 
+def _origin_of(row):
+    """(preset, preset_version) of a type row, as a copy records them."""
+    return tuple(None if mr.empty(row.get(c)) else str(row.get(c)).strip()
+                 for c in PRESET_COLUMNS)
+
+
+def _installed_presets(types):
+    """{preset name: newest version} of the presets whose own (shipped)
+    types are live in the project."""
+    installed = {}
+    for row in _live(types):
+        if not mr.is_preset_row(row):
+            continue
+        name = str(row.get("preset")).strip()
+        version = str(row.get("preset_version") or "").strip()
+        if name not in installed or mr.compare_versions(version, installed[name]) > 0:
+            installed[name] = version
+    return installed
+
+
+def _preset_fields(row, installed):
+    """What a type row says about presets, for the assistant: nothing for a
+    type of a user's own; ``preset_type: true`` for a preset's own,
+    read-only type; for a copy of a preset (``preset_type: false``) the
+    preset's newest version in this project (``preset_installed_version``,
+    null when none of its types is installed) and ``preset_outdated`` when
+    that version is newer than the one the copy was made from."""
+    if row is None or mr.empty(row.get("preset")):
+        return {}
+    if mr.is_preset_row(row):
+        return {"preset_type": True}
+    current = installed.get(str(row.get("preset")).strip())
+    return {
+        "preset_type": False,
+        "preset_installed_version": current,
+        "preset_outdated": current is not None and mr.compare_versions(
+            current, row.get("preset_version")) > 0,
+    }
+
+
+def _copy_hint(row, fields):
+    """The hint for a copy of a preset."""
+    made = (f"This type is a copy of the preset {row.get('preset')!r} version "
+            f"{row.get('preset_version')!r}; it is a type of its own and changes like "
+            "any other.")
+    if fields.get("preset_outdated"):
+        made += (f" Version {fields['preset_installed_version']!r} of the preset is "
+                 "installed now; the copy and its assets stay as they are. Tell the user, "
+                 "and only if they want it, compare the copy with the preset's type "
+                 "(preset_types) and take changes over with put_type.")
+    return made
+
+
 @_guarded
 async def list_types(store, cfg, include_deleted=False):
     include_deleted = _bool_param(include_deleted, "include_deleted")
@@ -1124,6 +1177,7 @@ async def list_types(store, cfg, include_deleted=False):
     types = await snap.rows(ASSET_TYPES)
     dps = _live(await snap.rows(TYPE_DATAPOINTS))
     assets = _live(await snap.rows(ASSETS))
+    installed = _installed_presets(types)
     count, used = {}, {}
     for dp in dps:
         count[str(dp.get("asset_type_id"))] = count.get(str(dp.get("asset_type_id")), 0) + 1
@@ -1138,10 +1192,13 @@ async def list_types(store, cfg, include_deleted=False):
         entry = strip_platform(row)
         entry["datapoint_count"] = count.get(tid, 0)
         entry["asset_count"] = used.get(tid, 0)
+        entry.update(_preset_fields(row, installed))
         entries.append(entry)
     entries.sort(key=lambda e: (bool(e.get("deleted")), e.get("name") or ""))
-    hint = ("Read a type as YAML with get_type; write one with put_type. Preset "
-            "types (preset set) are read-only - copy one (copy_type) to change it."
+    hint = ("Read a type as YAML with get_type; write one with put_type. A preset's "
+            "own types (preset_type true) are read-only - copy one (copy_type) to "
+            "change it; a copy (preset_type false) records the preset it was made "
+            "from, and preset_outdated says a newer version is installed."
             if entries else
             "No asset types yet - write one with put_type (dry_run first).")
     return _ok("ok", hint, count=len(entries), asset_types=entries)
@@ -1165,15 +1222,29 @@ async def get_type(store, cfg, asset_type_id=None):
     hint = ("Change the type by editing this YAML and passing it whole to put_type "
             f"with expected_tsp={row.get('tsp')!r}: datapoints left out are "
             "deleted, a datapoint keeps its id when you rename it.")
-    if not mr.empty(row.get("preset")):
+    fields = _preset_fields(row, _installed_presets(types))
+    if mr.is_preset_row(row):
         hint = "This is a preset type and cannot be changed. " + COPY_HINT
+    elif fields:
+        hint = _copy_hint(row, fields) + " " + hint
+        # The preset's own types now installed, to compare the copy with.
+        fields["preset_types"] = sorted(
+            ({"asset_type_id": t.get("asset_type_id"), "name": t.get("name"),
+              "preset_version": t.get("preset_version")}
+             for t in _live(types) if mr.is_preset_row(t)
+             and str(t.get("preset")).strip() == str(row.get("preset")).strip()),
+            key=lambda t: str(t["name"] or ""))
     return _ok("ok", hint, found=True, asset_type=strip_platform(row),
                yaml=mr.dump_document(document),
                datapoint_count=len(document["datapoints"]),
-               used_by=used_by, _meta=_meta(row))
+               used_by=used_by, **fields, _meta=_meta(row))
 
 
-async def _plan_type(store, cfg, snap, document, asset_type_id, actor, preset=None):
+async def _plan_type(store, cfg, snap, document, asset_type_id, actor, preset=None,
+                     origin=None):
+    """The rows a type document writes. ``preset`` = (name, version) writes
+    a preset's own type (write_preset_type); ``origin`` = (name, version)
+    records on a new type the preset it is copied from (copy_type)."""
     parsed, problem = mr.parse_document(document)
     if problem:
         _reject("invalid_value", [problem], "Pass the type as a YAML document.")
@@ -1214,19 +1285,30 @@ async def _plan_type(store, cfg, snap, document, asset_type_id, actor, preset=No
     live_existing = existing if existing is not None and not existing.get("deleted") else None
     warnings = []
 
-    doc_preset = parsed.get("preset")
+    doc_origin = (parsed.get("preset"), parsed.get("preset_version"))
     if preset is None:
-        if live_existing is not None and not mr.empty(live_existing.get("preset")):
+        if live_existing is not None and mr.is_preset_row(live_existing):
             _reject("preset",
                     [f"type {live_existing.get('name')!r} is part of the preset "
                      f"{live_existing.get('preset')!r} and cannot be changed"],
                     COPY_HINT)
-        if not mr.empty(doc_preset) or not mr.empty(parsed.get("preset_version")):
-            _reject("preset", ["preset types are shipped by the app, not written here"],
-                    "Leave preset and preset_version out (a copy of a preset type is "
-                    "a type of your own).")
+        if not all(mr.empty(v) for v in doc_origin):
+            # A copy's document (get_type) names the preset it was made
+            # from: written back unchanged, it is kept; it is never set or
+            # changed here (copy_type records it).
+            if existing is None or not mr.is_preset_copy(existing) or \
+                    tuple("" if mr.empty(v) else str(v).strip() for v in doc_origin) != \
+                    tuple(str(existing.get(c) or "").strip() for c in PRESET_COLUMNS):
+                _reject("preset",
+                        ["preset and preset_version say which preset a copy was made "
+                         "from; only copy_type writes them, and preset types are shipped "
+                         "by the app"],
+                        "Leave preset and preset_version out, or as get_type gives them "
+                        "for a copy (a copy of a preset type is a type of your own).")
+            origin = _origin_of(existing)
     else:
-        if live_existing is not None and mr.empty(live_existing.get("preset")):
+        if existing is not None and not mr.is_preset_row(existing) \
+                and (live_existing is not None or mr.is_preset_copy(existing)):
             _reject("preset", [f"type {tid} exists and is not a preset type"],
                     "A preset type needs an id of its own.")
 
@@ -1263,7 +1345,10 @@ async def _plan_type(store, cfg, snap, document, asset_type_id, actor, preset=No
     if problems:
         _reject("invalid_value", problems, "Fix the defaults block.")
 
-    stored = await snap.rows(TYPE_DATAPOINTS, asset_type_id=tid) if existing is not None else []
+    # A preset's rows are read also without a type row: a first load that
+    # stopped before its type row (written last) left datapoint rows.
+    stored = (await snap.rows(TYPE_DATAPOINTS, asset_type_id=tid)
+              if existing is not None or preset is not None else [])
     stored_by_id = _index(stored, "datapoint_id")
     live_stored = {k: r for k, r in stored_by_id.items() if not r.get("deleted")}
 
@@ -1303,6 +1388,8 @@ async def _plan_type(store, cfg, snap, document, asset_type_id, actor, preset=No
     type_row = {"asset_type_id": tid, "name": name, "description": description}
     if preset is not None:
         type_row["preset"], type_row["preset_version"] = preset
+    elif origin is not None:
+        type_row["preset"], type_row["preset_version"] = origin
     type_row = _stamp(type_row, actor)
     type_changes = None
     if live_existing is None:
@@ -1312,9 +1399,10 @@ async def _plan_type(store, cfg, snap, document, asset_type_id, actor, preset=No
         type_changes = mr.row_diff(type_row, live_existing,
                                    TYPE_COLUMNS + (PRESET_COLUMNS if preset else ()))
     writes = []
+    type_write = None
     if live_existing is None or type_changes:
-        type_payload = _null_stale(dict(type_row), existing)
-        writes.append((ASSET_TYPES, type_payload))
+        type_write = (ASSET_TYPES, _null_stale(dict(type_row), existing))
+        writes.append(type_write)
 
     added, changed, unchanged = [], [], 0
     columns = mr.row_columns("type")
@@ -1330,6 +1418,12 @@ async def _plan_type(store, cfg, snap, document, asset_type_id, actor, preset=No
     for dp_id in removed:
         writes.append((TYPE_DATAPOINTS, _stamp(
             {"asset_type_id": tid, "datapoint_id": dp_id}, actor, deleted=True)))
+    if preset is not None and type_write is not None:
+        # A preset's type row, which carries its version, goes last: a load
+        # that stops midway leaves the stored version as it was, so the next
+        # load of the new version sees it as newer and writes what is missing.
+        writes.remove(type_write)
+        writes.append(type_write)
 
     if live_existing is None and len(_live(types)) >= cfg.max_types and preset is None:
         _reject("limit_exceeded", [f"the project already has {len(_live(types))} types "
@@ -1559,9 +1653,10 @@ async def _type_param_warnings(snap, tid, desired, cap=25):
 
 
 async def _put_type(store, cfg, document, asset_type_id, expected_tsp, dry_run,
-                    actor, preset=None):
-    snap = _Snapshot(store)
-    plan = await _plan_type(store, cfg, snap, document, asset_type_id, actor, preset)
+                    actor, preset=None, origin=None, snap=None, before_write=None):
+    snap = snap or _Snapshot(store)
+    plan = await _plan_type(store, cfg, snap, document, asset_type_id, actor, preset,
+                            origin)
     if plan["existing"] is not None:
         _check_expected(expected_tsp, plan["existing"], "get_type")
     report = {
@@ -1583,6 +1678,12 @@ async def _put_type(store, cfg, document, asset_type_id, expected_tsp, dry_run,
                            "changes, then re-call with dry_run=false.",
                            changed=True, would_write=_preview(plan["writes"]), **report),
                        warnings=plan["warnings"])
+    if before_write is not None:
+        # The preset loader's last look before it writes (another loader
+        # may have written a newer version meanwhile).
+        stop = await before_write(plan)
+        if stop is not None:
+            return stop
     verb = "created" if plan["created"] else "changed"
     summary, failure = await _apply(
         store, actor, plan["writes"], f"{verb} asset type {plan['name']!r}",
@@ -1613,9 +1714,11 @@ async def copy_type(store, cfg, asset_type_id=None, name=None, description=None,
     document written as a new type, through the same checks as put_type:
     everything is validated before anything is written. The copy has its own
     id and its own datapoint rows under the same datapoint ids; changing
-    either type later leaves the other as it is. A preset's name and version
-    are not carried over (a type with ``preset`` set is read-only); the
-    response names them under ``copied_from``."""
+    either type later leaves the other as it is. The copy of a preset's type
+    (or of a copy of one) records the preset's name and version in
+    ``preset`` and ``preset_version`` (D16); written by a user, it is not a
+    preset type and can be changed. The response names the source under
+    ``copied_from``."""
     dry_run = _bool_param(dry_run, "dry_run")
     actor = _actor(configured_by)
     snap = _Snapshot(store)
@@ -1634,13 +1737,15 @@ async def copy_type(store, cfg, asset_type_id=None, name=None, description=None,
     document = _type_document(source, await snap.rows(TYPE_DATAPOINTS, asset_type_id=sid))
     for key in ("id",) + PRESET_COLUMNS:
         document.pop(key, None)
+    origin = _origin_of(source) if not mr.empty(source.get("preset")) else None
     document["name"] = name.strip()
     if description is not None:
         if description.strip():
             document["description"] = description
         else:
             document.pop("description", None)
-    response = await _put_type(store, cfg, document, None, None, dry_run, actor)
+    response = await _put_type(store, cfg, document, None, None, dry_run, actor,
+                               origin=origin)
     if response.get("ok"):
         response["copied_from"] = {c: source.get(c) for c in
                                    ("asset_type_id", "name", "preset", "preset_version")}
@@ -1648,6 +1753,10 @@ async def copy_type(store, cfg, asset_type_id=None, name=None, description=None,
             response["hint"] = ("Copied. The copy is a type of its own: change it with "
                                 "get_type and put_type, and give machines the copy with "
                                 "update_asset asset_type_id.")
+            if origin is not None:
+                response["hint"] += (f" It records that it was made from the preset "
+                                     f"{origin[0]!r} version {origin[1]!r}; a newer "
+                                     "version of the preset never changes it.")
     return response
 
 
@@ -1662,7 +1771,7 @@ async def delete_type(store, cfg, asset_type_id=None, expected_tsp=None,
     tid = str(existing.get("asset_type_id"))
     if existing.get("deleted"):
         return _ok("no_change", "The type is already deleted.", changed=False)
-    if not mr.empty(existing.get("preset")):
+    if mr.is_preset_row(existing):
         _reject("preset", [f"type {existing.get('name')!r} is part of the preset "
                            f"{existing.get('preset')!r} and cannot be deleted"],
                 "Preset types stay; simply do not use it.")
@@ -2106,8 +2215,8 @@ async def get_asset(store, cfg, asset_id=None):
                    found=True, deleted=True, asset=strip_platform(row))
     connection = _index(await snap.rows(CONNECTIONS), "connection_id").get(
         str(row.get("connection_id")))
-    type_row = _index(await snap.rows(ASSET_TYPES), "asset_type_id").get(
-        str(row.get("asset_type_id")))
+    types = await snap.rows(ASSET_TYPES)
+    type_row = _index(types, "asset_type_id").get(str(row.get("asset_type_id")))
     own = await snap.rows(ASSET_DATAPOINTS, asset_id=aid)
     own_live = sorted(_live(own), key=lambda r: str(r.get("datapoint_id")))
     warnings = []
@@ -2139,9 +2248,10 @@ async def get_asset(store, cfg, asset_id=None):
                         ("connection_id", "name", "gateway_id", "enabled", "demo_mode",
                          "collect_interval", "deleted", *cfg.connection_columns)}
                        if connection is not None else None),
-        "asset_type": ({k: type_row.get(k) for k in
-                        ("asset_type_id", "name", "preset",
-                         "preset_version", "deleted")}
+        "asset_type": ({**{k: type_row.get(k) for k in
+                           ("asset_type_id", "name", "preset",
+                            "preset_version", "deleted")},
+                        **_preset_fields(type_row, _installed_presets(types))}
                        if type_row is not None else None),
         "own_datapoints": [mr.row_to_entry(r, "asset") for r in own_live],
         "resolved_count": len(resolved),
@@ -2577,11 +2687,51 @@ def model_handlers(store, cfg):
     return handlers
 
 
+def _same_preset(row, name):
+    """Whether a type row is a live, own type of the preset ``name``."""
+    return (row is not None and not row.get("deleted") and mr.is_preset_row(row)
+            and str(row.get("preset")).strip() == name)
+
+
+def _older_than_stored(tid, name, version, stored_version):
+    return _ok("no_change",
+               f"The project has version {stored_version!r} of the preset {name!r} "
+               f"already; version {version!r} is older and was not loaded (a gateway or "
+               "an app on an older release). Nothing was written.",
+               changed=False, asset_type_id=tid, preset=name, preset_version=version,
+               stored_preset_version=stored_version, older_version=True)
+
+
+def _outdated_copies(types, name, version):
+    """The live copies of the preset ``name`` made from a version older
+    than ``version`` (they stay as they are)."""
+    copies = [{"asset_type_id": t.get("asset_type_id"), "name": t.get("name"),
+               "preset_version": t.get("preset_version")}
+              for t in _live(types) if mr.is_preset_copy(t)
+              and str(t.get("preset")).strip() == name
+              and mr.compare_versions(version, t.get("preset_version")) > 0]
+    return sorted(copies, key=lambda c: str(c["name"] or ""))[:FAILING_ASSETS_CAP]
+
+
 async def write_preset_type(store, cfg, document, preset, preset_version,
                             dry_run=False, configured_by="preset"):
-    """The seam for the app's own code: write a preset type (fixed id,
-    ``preset`` and ``preset_version`` set). The RPC tools never write or
-    change preset rows. Returns the put_type response."""
+    """The seam for the app's own code: load one type of a preset (fixed
+    id, ``preset`` and ``preset_version`` set). The RPC tools never write or
+    change a preset's own rows. Returns the put_type response plus
+    ``preset``, ``preset_version``, ``stored_preset_version`` and
+    ``outdated_copies``; never raises.
+
+    * The same version again writes only what differs from the stored rows
+      (nothing, normally; what a load that stopped midway left out).
+    * A newer version replaces the type's datapoint rows (added, changed,
+      and removed ones as ``deleted`` rows), the type row with the version
+      last. Assets on the preset's type follow it; a version that would
+      break one is refused like put_type's change, with the reach.
+    * An older version than the stored one is ignored (``no_change``,
+      ``older_version: true``): a gateway on an older release must not take
+      the project back.
+    * Copies of the preset (types users made with copy_type) are never
+      touched."""
     try:
         if not isinstance(preset, str) or not preset.strip():
             _reject("invalid_value", ["preset must name the preset"], "Pass preset.")
@@ -2594,9 +2744,60 @@ async def write_preset_type(store, cfg, document, preset, preset_version,
                 parsed.get("id") or parsed.get("asset_type_id")):
             _reject("invalid_value", [problem or "a preset type needs its fixed id"],
                     "Give the preset type its id.")
+        name, version = preset.strip(), str(preset_version).strip()
+        given = str(parsed.get("id") or parsed.get("asset_type_id")).strip()
         parsed = {k: v for k, v in parsed.items() if k not in PRESET_COLUMNS}
+        actor, notes = configured_by, []
+        if actor in mr.USER_WRITERS:
+            # "agent" and "board" mark a user's copy of a preset; the
+            # preset's own rows would turn into a copy anyone may change.
+            notes.append(f"configured_by {actor!r} marks a user's type; the preset's "
+                         "rows were written with configured_by 'preset'")
+            actor = "preset"
         async with cfg.lock:
-            return await _put_type(store, cfg, parsed, None, None, dry_run, configured_by,
-                                   preset=(preset.strip(), str(preset_version).strip()))
+            snap = _Snapshot(store)
+            types = await snap.rows(ASSET_TYPES)
+            by_id = _index(types, "asset_type_id")
+            stored = by_id.get(given) or by_id.get(given.lower())
+            stored_version = None
+            if _same_preset(stored, name):
+                stored_version = str(stored.get("preset_version") or "").strip()
+                if mr.compare_versions(version, stored_version) < 0:
+                    return _older_than_stored(stored.get("asset_type_id"), name, version,
+                                              stored_version)
+            elif stored is not None and not stored.get("deleted") \
+                    and mr.is_preset_row(stored):
+                notes.append(f"type {given} belonged to the preset {stored.get('preset')!r}; "
+                             f"it now belongs to {name!r}")
+
+            async def before_write(plan):
+                rows, err = await store.read(ASSET_TYPES, asset_type_id=plan["id"])
+                current = rows[-1] if rows and err is None else None
+                if _same_preset(current, name) and mr.compare_versions(
+                        version, current.get("preset_version")) < 0:
+                    return _older_than_stored(plan["id"], name, version,
+                                              str(current.get("preset_version")).strip())
+                return None
+
+            try:
+                response = await _put_type(store, cfg, parsed, None, None, dry_run, actor,
+                                           preset=(name, version), snap=snap,
+                                           before_write=before_write)
+            except _Reject as r:
+                response = r.response
+        if response.get("older_version"):
+            return response
+        response["preset"], response["preset_version"] = name, version
+        response["stored_preset_version"] = stored_version
+        if response.get("ok"):
+            response["outdated_copies"] = _outdated_copies(types, name, version)
+            if stored_version is not None and response.get("changed") \
+                    and mr.compare_versions(version, stored_version) == 0:
+                notes.append(f"the stored rows of {name!r} {version!r} differed from the "
+                             "document (a load that stopped midway, or a document changed "
+                             "without a new version): they were written again")
+        if notes:
+            response["warnings"] = response.get("warnings", []) + notes
+        return response
     except _Reject as r:
         return r.response

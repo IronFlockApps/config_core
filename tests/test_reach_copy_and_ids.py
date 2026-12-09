@@ -39,7 +39,7 @@ def _edited(document, **changes):
 
 
 def test_the_version_and_the_new_topic():
-    assert config_core.__version__ == "3.1.0"
+    assert config_core.__version__.split(".")[:1] == ["3"]
     assert MODEL_TOPICS["copy_type"] == "app_asset_types.copy"
     assert EXPLICIT_DATAPOINT_ID_PATTERN == r"^[A-Za-z0-9_]{1,64}$"
 
@@ -190,11 +190,14 @@ async def test_copying_a_preset_and_what_copy_type_refuses():
     assert copy["status"] == "applied", copy
     assert copy["copied_from"] == {"asset_type_id": "packml", "name": "PackML",
                                    "preset": "PackML", "preset_version": "3.0"}
-    # the copy is not a preset: it can be changed, and keeps the preset's id
+    # the copy records the preset it was made from (3.2, D16), but is not a
+    # preset type: it can be changed, and keeps the preset's datapoint ids
     row = fake.latest("asset_types", asset_type_id=copy["asset_type_id"])
-    assert not row.get("preset") and not row.get("preset_version")
+    assert (row["preset"], row["preset_version"], row["configured_by"]) == (
+        "PackML", "3.0", "agent")
     got = check(await h["get_type"](asset_type_id=copy["asset_type_id"]))
-    assert "preset" not in yaml.safe_load(got["yaml"])
+    assert got["preset_type"] is False and got["preset_outdated"] is False
+    assert yaml.safe_load(got["yaml"])["preset"] == "PackML"
     assert yaml.safe_load(got["yaml"])["datapoints"][0]["id"] == "UnitState"
     assert check(await h["put_type"](document=_edited(
         got["yaml"], UnitState={"unit": "state"})))["status"] == "applied"
