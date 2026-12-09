@@ -57,7 +57,7 @@ def _live_ids(fake, tid):
 
 
 def test_the_version():
-    assert config_core.__version__ == "3.2.0"
+    assert config_core.__version__ == "3.3.0"
 
 
 @pytest.mark.parametrize("a, b, expected", [

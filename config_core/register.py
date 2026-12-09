@@ -66,6 +66,8 @@ MODEL_TOPICS = {
     "put_type": "app_asset_types.put",
     "delete_type": "app_asset_types.delete",
     "copy_type": "app_asset_types.copy",
+    "export_type": "app_asset_types.export",
+    "import_type": "app_asset_types.import",
     "list_assets": "app_asset_instances.list",
     "get_asset": "app_asset_instances.get",
     "create_asset": "app_asset_instances.create",
@@ -233,7 +235,8 @@ async def register_asset_model_tools(ironflock, *, connection_columns=(),
                                      secret_columns=(), topics=None,
                                      name_pattern=ASSET_NAME_PATTERN,
                                      max_connections=200, max_assets=1000,
-                                     max_types=500, device_key=None):
+                                     max_types=500, device_key=None,
+                                     bundled_presets=None):
     """Register the asset-model tools (collector_core >= 4.0 tables:
     ``connections``, ``asset_types``, ``asset_type_datapoints``,
     ``asset_instances``, ``asset_datapoints``; ``resolved_datapoints`` and
@@ -270,6 +273,12 @@ async def register_asset_model_tools(ironflock, *, connection_columns=(),
     and asset names. ``max_connections`` caps the connections per gateway,
     ``max_assets`` and ``max_types`` the live assets and types of the
     project. ``device_key`` defaults to the DEVICE_KEY env var.
+
+    ``bundled_presets`` (3.3) names the presets the app itself ships and
+    writes at its start: a list (or a callable returning one) of
+    ``{"preset": name, "asset_type_id": id}``. ``import_type`` refuses a file
+    that claims such a preset name or type id, because the app would write
+    it back. An app that loads no presets passes nothing.
     """
     merged = dict(MODEL_TOPICS)
     merged.update(topics or {})
@@ -292,7 +301,7 @@ async def register_asset_model_tools(ironflock, *, connection_columns=(),
             validate_datapoint=validate_datapoint,
             secret_columns=secret_columns, name_pattern=name_pattern,
             max_connections=max_connections, max_assets=max_assets,
-            max_types=max_types,
+            max_types=max_types, bundled_presets=bundled_presets,
         )
         return store, model_handlers(store, cfg)
 

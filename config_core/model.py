@@ -22,9 +22,12 @@ or writes its rows in order and reports what landed.
 
 import asyncio
 import difflib
+import hashlib
+import json
 import re
 
 from . import model_rows as mr
+from . import typefiles as tf
 from .collector import _coerce_core
 from .documents import (
     MAX_DATAPOINTS,
@@ -120,7 +123,8 @@ class ModelConfig:
     def __init__(self, connection_columns=(), validate_connection=None,
                  validate_datapoint=None, secret_columns=(),
                  name_pattern=ASSET_NAME_PATTERN, max_connections=200,
-                 max_assets=1000, max_types=500):
+                 max_assets=1000, max_types=500, bundled_presets=None):
+        self.bundled_presets = bundled_presets
         self.connection_columns = tuple(
             c for c in connection_columns
             if c not in CONNECTION_CORE_COLUMNS
@@ -135,6 +139,24 @@ class ModelConfig:
         self.max_assets = max_assets
         self.max_types = max_types
         self.lock = asyncio.Lock()
+
+    def bundled(self):
+        """(names, ids) of the presets the app ships, lower-cased: what an
+        imported file may not claim (the app would write it back at its next
+        start)."""
+        source = self.bundled_presets
+        items = source() if callable(source) else (source or ())
+        names, ids = set(), set()
+        for item in items:
+            if isinstance(item, dict):
+                name, tid = item.get("preset"), item.get("asset_type_id")
+            else:
+                name, tid = item
+            if not mr.empty(name):
+                names.add(str(name).strip().lower())
+            if not mr.empty(tid):
+                ids.add(str(tid).strip().lower())
+        return names, ids
 
     @property
     def connection_allowed(self):
@@ -1804,6 +1826,337 @@ async def delete_type(store, cfg, asset_type_id=None, expected_tsp=None,
 
 
 # ==========================================================================
+# Types as files (3.3, decision D13)
+# ==========================================================================
+
+# The label an imported preset's rows carry (configured_by). Anything but
+# agent and board makes a row a preset's own (model_rows.is_preset_row), so
+# the tools treat it like a bundled preset, and it tells the two apart in the
+# tables without a column of its own.
+IMPORTED_PRESET_LABEL = "preset_file"
+
+_PLAN_FIELDS = ("asset_type_id", "created", "changed", "type_changes", "datapoints",
+                "generated_ids", "affected_assets", "affected_count", "affected_truncated",
+                "stored_preset_version", "outdated_copies", "failing_assets", "warnings")
+
+
+def _file_of(row, dp_rows):
+    """The type file of a stored type: the document of get_type under
+    ``type``; a preset's own type also names its preset and version at the
+    top, a copy keeps where it came from inside the document."""
+    document = _type_document(row, dp_rows)
+    out = {}
+    if mr.is_preset_row(row):
+        out["preset"] = str(row.get("preset")).strip()
+        out["preset_version"] = str(row.get("preset_version") or "").strip()
+        for key in tf.PRESET_KEYS:
+            document.pop(key, None)
+    out["type"] = document
+    return out
+
+
+@_guarded
+async def export_type(store, cfg, asset_type_id=None):
+    """The type file of one type: YAML text with the type's id and its
+    datapoint ids, for the assistant to hand to the user. Importing it
+    again, here or in another installation, updates the same type."""
+    snap = _Snapshot(store)
+    types = await snap.rows(ASSET_TYPES)
+    row = _find(types, "asset_type_id", asset_type_id, "asset type", "list_types")
+    if row.get("deleted"):
+        _reject("not_found", [f"type {row.get('name')!r} was deleted"],
+                "Export a live type (list_types).")
+    tid = str(row.get("asset_type_id"))
+    dps = await snap.rows(TYPE_DATAPOINTS, asset_type_id=tid)
+    text = mr.dump_document(_file_of(row, dps))
+    size = len(text.encode("utf-8"))
+    if size > tf.MAX_FILE_BYTES:
+        _reject("limit_exceeded",
+                [f"the file would be {size // 1024} KiB (limit {tf.MAX_FILE_BYTES // 1024} "
+                 "KiB); an import would refuse it"],
+                "Split the type into two types first.")
+    extra = {}
+    if mr.is_preset_row(row):
+        kind = "preset"
+        hint = ("This is a preset's own type: the file names the preset and its version, so "
+                "importing it elsewhere installs a read-only preset (an app that ships the "
+                "same preset refuses it). To adapt it, copy it (copy_type) and export the copy.")
+    elif not mr.empty(row.get("preset")):
+        kind = "copy"
+        extra = {"preset": row.get("preset"), "preset_version": row.get("preset_version")}
+        hint = (f"This type is a copy of the preset {row.get('preset')!r} version "
+                f"{row.get('preset_version')!r}; the file records that inside the type and "
+                "stays a plain type file. A machine builder who wants to ship it as a "
+                "preset of their own adds preset and preset_version at the top of the file.")
+    else:
+        kind = "type"
+        hint = ("Give the file to the user as text to save (for example as file_name); "
+                "importing it again, here or in another installation, updates this same type.")
+    return _ok("ok", hint, found=True, asset_type_id=tid, name=row.get("name"), kind=kind,
+               file=text, file_name=tf.file_name_for(row.get("name")), bytes=size,
+               datapoint_count=len(_live(dps)), **extra)
+
+
+def _plan_fields(response):
+    return {k: response[k] for k in _PLAN_FIELDS if k in response}
+
+
+def _token(parsed, response):
+    """A short fingerprint of exactly this file and exactly the change the
+    dry run showed: the real call must name it, so an overwrite happens only
+    after the dry run was made and the change has not moved since."""
+    body = {
+        "file": parsed["content_sha256"], "preset": parsed["preset"],
+        "version": parsed["preset_version"], "origin": parsed["origin"],
+        "type_changes": response.get("type_changes"),
+        "datapoints": response.get("datapoints"),
+        "affected": sorted(str(a.get("asset_id")) for a in
+                           response.get("affected_assets") or []),
+        "affected_count": response.get("affected_count"),
+    }
+    text = json.dumps(body, sort_keys=True, default=str, separators=(",", ":"))
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def _refuse(code, problems, hint, **extra):
+    _reject(code, problems, hint, result="refused", **extra)
+
+
+def _confirmation_needed(parsed, response, kind):
+    """Refuse the real call of an overwrite whose dry run was not shown."""
+    token = _token(parsed, response)
+    return token, _rejected(
+        "confirmation_required",
+        [f"this import changes the stored type {response.get('asset_type_id')!r}; the user "
+         "has to see what changes and which machines it reaches first"],
+        "Call import_type with dry_run=true, show the user type_changes, datapoints and "
+        "affected_assets, and after they agree call again with dry_run=false and "
+        "confirm set to the dry run's confirm.",
+        result="refused", kind=kind, confirm=token, needs_confirmation=True,
+        **_plan_fields(response))
+
+
+async def _stored_type(snap, tid):
+    types = await snap.rows(ASSET_TYPES)
+    by_id = _index(types, "asset_type_id")
+    return types, by_id.get(tid) or by_id.get(tid.lower())
+
+
+@_guarded
+async def import_type(store, cfg, file=None, dry_run=False, confirm=None,
+                      configured_by=None):
+    """Import a type file (``export_type``, or a machine builder's preset
+    file).
+
+    * **A plain file** (no preset name) is written under its ids like
+      ``put_type``. A new type is written at once; a stored type of the
+      same id is overwritten only by a call that names the ``confirm`` of a
+      dry run (the changes and the machines it reaches are in that dry
+      run).
+    * **A preset file** (``preset`` and ``preset_version``) goes through
+      ``write_preset_type``: it becomes a read-only preset type, replaced
+      only by a newer version (the same or an older one changes nothing),
+      copies are never touched and the response names the outdated ones.
+
+    ``result``: ``written``, ``would_write`` (dry run), ``unchanged``,
+    ``ignored`` (an older or the same version of a preset) or ``refused``.
+    The file's id, a bundled preset's name or id, a type of the user's
+    under a preset's id and a taken type name are refused."""
+    dry_run = _bool_param(dry_run, "dry_run")
+    actor = _actor(configured_by)
+    if confirm is not None and not isinstance(confirm, str):
+        _reject("invalid_value", ["confirm must be the text a dry run returned"],
+                "Pass the confirm of the dry run, or leave it out.")
+    if isinstance(file, str) and len(file.encode("utf-8")) > tf.MAX_FILE_BYTES:
+        _refuse("limit_exceeded",
+                [f"the file is larger than {tf.MAX_FILE_BYTES // 1024} KiB"],
+                "A type file holds one type; check that this is the file.")
+    parsed, problems = tf.parse_type_file(file)
+    if problems:
+        _refuse("invalid_value", problems,
+                "A type file is what export_type gives (or a preset file of the same "
+                "format); fix what is listed. Nothing was written.")
+    names, ids = cfg.bundled()
+    tid = parsed["asset_type_id"]
+    if parsed["preset"] is not None:
+        response = await _import_preset(store, cfg, parsed, dry_run, confirm, names, ids)
+    else:
+        response = await _import_plain(store, cfg, parsed, dry_run, confirm, actor, ids)
+    if parsed["warnings"]:
+        response["warnings"] = response.get("warnings", []) + parsed["warnings"]
+    return response
+
+
+async def _import_plain(store, cfg, parsed, dry_run, confirm, actor, bundled_ids):
+    tid = parsed["asset_type_id"]
+    if tid.lower() in bundled_ids:
+        _refuse("bundled_preset",
+                [f"{tid!r} is the id of a preset type this app ships; the app writes it "
+                 "back at every start"],
+                "A plain file cannot use a preset's id. Copy the preset (copy_type) and "
+                "export the copy, which has an id of its own.")
+    async with cfg.lock:
+        snap = _Snapshot(store)
+        _, stored = await _stored_type(snap, tid)
+        live = stored if stored is not None and not stored.get("deleted") else None
+        if live is not None and mr.is_preset_row(live):
+            _refuse("preset",
+                    [f"{tid!r} is a preset's own type ({live.get('preset')!r} "
+                     f"{live.get('preset_version')!r}) and is read-only"],
+                    "A plain file never replaces a preset's type. Copy the preset "
+                    "(copy_type) and import the file under the copy's id, or give the "
+                    "file an id of its own (leave id out of a copy).")
+        warnings = []
+        origin = parsed["origin"]
+        if live is not None:
+            kept = _origin_of(live) if not mr.empty(live.get("preset")) else None
+            if origin != kept:
+                if origin is not None:
+                    warnings.append("the file says the type was copied from the preset "
+                                    f"{origin[0]!r} {origin[1]!r}; the stored type's own "
+                                    "record is kept")
+            origin = kept
+        try:
+            plan = await _put_type(store, cfg, dict(parsed["document"]), None, None, True,
+                                   actor, origin=origin, snap=snap)
+        except _Reject as r:
+            if r.response.get("code") == "already_exists":
+                other = (r.response.get("asset_type") or {}).get("asset_type_id")
+                r.response.update(
+                    result="refused", hint=(
+                        f"The name {parsed['name']!r} belongs to another type"
+                        + (f" ({other})" if other else "")
+                        + " in this installation, and an import never merges by name. "
+                        "Rename one of the two, or import the file again after that "
+                        "(the file's id stays)."))
+            else:
+                r.response.setdefault("result", "refused")
+            raise
+        kind = "type"
+        if plan["status"] == "no_change":
+            plan.update(result="unchanged", kind=kind)
+            return _finish(plan, (plan.get("warnings") or []) + warnings)
+        overwrite = not plan["created"]
+        token = _token(parsed, plan)
+        if dry_run:
+            hint = ("Valid - nothing was written. Show the user what changes "
+                    + ("and which machines it reaches (affected_assets), then call "
+                       "import_type again with dry_run=false and confirm set to this "
+                       "confirm." if overwrite else
+                       "(a new type), then call again with dry_run=false."))
+            fields = {k: v for k, v in plan.items() if k != "would_write"}
+            fields.update(status="dry_run", hint=hint, result="would_write", kind=kind,
+                          needs_confirmation=overwrite)
+            if overwrite:
+                fields["confirm"] = token
+            return _finish(fields, (plan.get("warnings") or []) + warnings)
+        if overwrite and confirm != token:
+            return _confirmation_needed(parsed, plan, kind)[1]
+        done = await _put_type(store, cfg, dict(parsed["document"]), None, None, False,
+                               actor, origin=origin)
+        done.update(result="written" if done.get("ok") and done.get("status") == "applied"
+                    else ("unchanged" if done.get("ok") else "refused"), kind=kind)
+        return _finish(done, (done.get("warnings") or []) + warnings)
+
+
+def _classify_preset(response, version):
+    """(result, response): what a write_preset_type answer means for an
+    import. The loader rewrites the stored rows of the same version (it
+    completes a load that stopped midway); an import never does: a file
+    whose version is not newer changes nothing."""
+    if not response.get("ok"):
+        return ("refused" if response.get("status") == "rejected" else "failed"), response
+    if response.get("older_version"):
+        return "ignored", response
+    if response.get("status") == "no_change":
+        return "unchanged", response
+    stored = response.get("stored_preset_version")
+    if stored is not None and mr.compare_versions(version, stored) == 0:
+        response = {k: v for k, v in response.items()
+                    if k not in ("would_write", "affected_assets", "affected_count")}
+        response.update(
+            status="no_change", changed=False, same_version_differs=True,
+            hint=(f"The project has version {stored!r} of this preset; the file is the same "
+                  "version with other content, and an import changes nothing then. The "
+                  "builder raises preset_version to ship the change. Nothing was written."))
+        return "ignored", response
+    return None, response
+
+
+async def _import_preset(store, cfg, parsed, dry_run, confirm, bundled_names, bundled_ids):
+    tid, name, version = parsed["asset_type_id"], parsed["preset"], parsed["preset_version"]
+    if name.lower() in bundled_names or tid.lower() in bundled_ids:
+        _refuse("bundled_preset",
+                [f"the preset {name!r} / type {tid!r} is one this app ships; it writes it "
+                 "back at every gateway start, so an imported file could not stay"],
+                "The app's own presets change only with an app release. Import the file "
+                "under another preset name and type id, or use the bundled preset.")
+    snap = _Snapshot(store)
+    types, stored = await _stored_type(snap, tid)
+    live = stored if stored is not None and not stored.get("deleted") else None
+    if live is not None and not mr.is_preset_row(live):
+        own = ("a copy of the preset " + repr(live.get("preset"))
+               if mr.is_preset_copy(live) else "a type of your own")
+        _refuse("preset",
+                [f"{tid!r} is {own} ({live.get('name')!r}); a preset file never replaces "
+                 "a user's type"],
+                "Give the preset type an id of its own (the machine builder's file), or "
+                "delete or rename the type of that id if it is not needed; the "
+                "preset would then be installed.")
+    if live is not None and str(live.get("preset")).strip() != name:
+        _refuse("preset",
+                [f"{tid!r} belongs to the preset {live.get('preset')!r}, the file says "
+                 f"{name!r}"],
+                "A preset's type id belongs to one preset; ask the builder for a file with "
+                "ids of its own.")
+    own_id = str(live.get("asset_type_id")) if live is not None else tid
+    clash = [t for t in _live(types) if (t.get("name") or "").strip() == parsed["name"]
+             and str(t.get("asset_type_id")) != own_id]
+    if clash:
+        _refuse("already_exists",
+                [f"a type named {parsed['name']!r} already exists "
+                 f"({clash[0].get('asset_type_id')})"],
+                "Type names are unique and an import never merges by name: rename that "
+                "type, or have the builder rename the preset's type.",
+                asset_type=strip_platform(clash[0]))
+    kind = "preset"
+
+    async def load(dry):
+        return await write_preset_type(store, cfg, dict(parsed["document"]), name, version,
+                                       dry_run=dry, configured_by=IMPORTED_PRESET_LABEL)
+
+    plan = await load(True)
+    result, plan = _classify_preset(plan, version)
+    if result is not None:
+        plan.update(result=result, kind=kind)
+        return plan
+    overwrite = not plan.get("created")
+    token = _token(parsed, plan)
+    if dry_run:
+        plan = {k: v for k, v in plan.items() if k != "would_write"}
+        plan.update(
+            result="would_write", kind=kind, needs_confirmation=overwrite,
+            hint=("Valid - nothing was written. "
+                  + ("Show the user what changes, the machines on the preset's type that "
+                     "follow it (affected_assets) and the copies that become outdated "
+                     "(outdated_copies), then call import_type again with dry_run=false and "
+                     "confirm set to this confirm." if overwrite else
+                     "The preset is new here; call again with dry_run=false to install "
+                     "it.")))
+        if overwrite:
+            plan["confirm"] = token
+        return plan
+    if overwrite and confirm != token:
+        return _confirmation_needed(parsed, plan, kind)[1]
+    done = await load(False)
+    result, done = _classify_preset(done, version)
+    if result is None:
+        result = "written" if done.get("status") == "applied" else "unchanged"
+    done.update(result=result, kind=kind)
+    return done
+
+
+# ==========================================================================
 # Assets
 # ==========================================================================
 
@@ -2660,6 +3013,9 @@ _OPERATIONS = {
                                   "configured_by"), True),
     "copy_type": (copy_type, ("asset_type_id", "name", "description", "dry_run",
                               "configured_by"), True),
+    "export_type": (export_type, ("asset_type_id",), False),
+    # import_type takes cfg.lock itself (write_preset_type does too)
+    "import_type": (import_type, ("file", "dry_run", "confirm", "configured_by"), False),
     "list_assets": (list_assets, ("connection_id", "asset_type_id", "include_deleted"), False),
     "get_asset": (get_asset, ("asset_id",), False),
     "create_asset": (create_asset, ("fields", "asset_id", "datapoints", "defaults",

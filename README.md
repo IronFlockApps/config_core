@@ -55,7 +55,7 @@ the agent in the app's ai-template so it inspects `error-logs`,
 
 ```
 ironflock>=1.6.0
-ironflock-config-core @ git+https://github.com/RecordEvolutionApps/config_core.git@v3.2.0
+ironflock-config-core @ git+https://github.com/RecordEvolutionApps/config_core.git@v3.3.0
 ```
 
 In the app's `ProtocolAdapter.start_background(collector)` — the seam where
@@ -188,7 +188,7 @@ failed = await register_asset_model_tools(
     validate_datapoint=validate_datapoint,      # optional, see below
     # secret_columns=(), topics=None, name_pattern=ASSET_NAME_PATTERN,
     # max_connections=200, max_assets=1000, max_types=500,
-    # device_key=None,
+    # device_key=None, bundled_presets=None,
 )
 ```
 
@@ -205,6 +205,10 @@ raises, like the other entry points. It can run next to
   nulls them (the `clear_on_delete` of the other entry points).
 - `name_pattern` — the rule for connection and asset names
   (`ASSET_NAME_PATTERN` by default; the Industrial Collector passes its own).
+- `bundled_presets` (3.3) — the presets the app itself ships and writes at
+  its start: a list, or a callable returning one, of `{"preset": name,
+  "asset_type_id": id}`. `import_type` refuses a file that claims such a
+  name or id (see [Types as files](#types-as-files-export_type-and-import_type)).
 - `max_connections` caps the live connections per gateway, `max_assets`
   and `max_types` the live assets and types of the project.
 
@@ -293,6 +297,8 @@ everything, write nothing, return `would_write`) and `configured_by`.
 | `get_type` | `app_asset_types.get` | `asset_type_id` | `yaml` (the document), `asset_type`, `used_by`, `_meta`; 3.2: `preset_type`, and on a copy of a preset `preset_installed_version`, `preset_outdated`, `preset_types` |
 | `put_type` | `app_asset_types.put` | `document`, `asset_type_id`?, `expected_tsp`, `dry_run` | `asset_type_id`, `created`, `type_changes`, `datapoints` {`added`, `changed`, `removed`, `unchanged`}, `generated_ids`, `affected_assets`, `affected_count` (3.1, see [What a type change reaches](#what-a-type-change-reaches)) |
 | `copy_type` (3.1) | `app_asset_types.copy` | `asset_type_id`, `name`, `description`?, `dry_run` | as `put_type`, plus `copied_from` {`asset_type_id`, `name`, `preset`, `preset_version`}; since 3.2 the copy of a preset records `preset` and `preset_version` |
+| `export_type` (3.3) | `app_asset_types.export` | `asset_type_id` | `file` (the type file as YAML text), `file_name`, `kind`, `bytes`, `datapoint_count`; see [Types as files](#types-as-files-export_type-and-import_type) |
+| `import_type` (3.3) | `app_asset_types.import` | `file`, `dry_run`, `confirm`, `configured_by` | `result` (`written`, `would_write`, `unchanged`, `ignored`, `refused`), `kind`, `needs_confirmation`, `confirm`, and `put_type`'s fields (`asset_type_id`, `type_changes`, `datapoints`, `affected_assets`, ...); a preset file also `outdated_copies` |
 | `delete_type` | `app_asset_types.delete` | `asset_type_id`, `expected_tsp`, `dry_run` | `previous_yaml` |
 | `list_assets` | `app_asset_instances.list` | `connection_id`, `asset_type_id`, `include_deleted` | `assets` (with `connection_name`, `gateway_id`, `type_name`, `live_status`) |
 | `get_asset` | `app_asset_instances.get` | `asset_id` | `asset`, `connection`, `asset_type` (3.2: with `preset_type`, `preset_installed_version`, `preset_outdated`), `own_datapoints`, `deviations` (3.1, see [An asset's own datapoints](#an-assets-own-datapoints)), `resolved_datapoints` (at most 500; `resolved_count`), `live_status`, `checks`, `_meta` |
@@ -313,7 +319,12 @@ the call: `status: failed`, `code: write_failed`, with `written` and
 - `other_gateway` — the connection (or the asset's connection) belongs to
   another gateway; call the tool with that gateway's `device_key`.
 - `in_use` — a delete that would leave rows pointing at nothing (below).
-- `preset` — a change to a preset type.
+- `preset` — a change to a preset type; since 3.3 also an import that would
+  replace a user's type with a preset, or a preset's type with a plain file.
+- `bundled_preset` (3.3) — an import claims a preset name or type id the
+  app ships.
+- `confirmation_required` (3.3) — an import that overwrites a stored type
+  without the `confirm` of its dry run.
 
 **Fields.** A connection: `name`, `collect_interval` (whole seconds >= 1),
 `enabled`, `demo_mode` and the app's columns; created with
@@ -576,6 +587,106 @@ the caller repeat the whole document. Refusals: `invalid_name` (no name),
 `already_exists` (the name is taken), `not_found` (no such type, or it was
 deleted), and what `put_type` refuses.
 
+### Types as files: `export_type` and `import_type`
+
+A type travels as one YAML file (3.3, decision D13): out of one
+installation with `export_type`, into the same or another with
+`import_type`. The file carries the type's id and the ids of its
+datapoints, so importing it again updates the same type, anywhere.
+
+```yaml
+# a plain type file: what export_type gives
+type:                                   # exactly the document of get_type
+  id: 6f1c2d4e-0b7a-4c55-9d0e-3a5b8f7e2c11
+  name: Carton packer P200
+  description: Packs cartons
+  datapoints:
+    - {id: state, name: State, address: "DB{db}.DBW0", data_type: INT}
+```
+
+```yaml
+# a preset file: the same, with a preset name and version on top
+preset: Acme press data
+preset_version: "2.1"                   # in quotes: 2.10 is not 2.1
+content_sha256:                         # optional: version -> hash of `type`
+  "2.1": 9f2c...
+type:
+  id: acme.press                        # the preset's fixed id: any text without spaces
+  name: Acme press
+  datapoints: [...]
+```
+
+- **Keys.** A file has `type` (required), and `preset` with
+  `preset_version` (both or neither), and `content_sha256`. Any other key,
+  a `type` without id, name or a `datapoints` list, a bare type document
+  (the YAML of `get_type` without the `type:` wrapper), several YAML
+  documents, a YAML alias (`*name`; an alias bomb stays small as text) and
+  a file over `MAX_FILE_BYTES` (512 KiB) are refused. Nothing is written
+  for a refused file. The bundled preset files of an app are this format.
+- **`content_sha256`** is the ledger an app keeps in its own bundled files so
+  that a shipped version never changes silently
+  (`type_content_hash(document)`: SHA-256 over the canonical JSON of the type
+  document without the preset keys). `export_type` does not write it; a
+  machine builder may add it, and an import refuses a file whose ledger
+  entry for its own version does not match its type (the type was edited
+  without a new version). A plain file's ledger is ignored.
+- **`export_type`** (read-only) returns `file` (the text; `file_name` suggests
+  `carton-packer-p200.type.yml`) and `kind`: `type` (a user's type), `copy`
+  (a copy of a preset: the file keeps `preset` and `preset_version` *inside*
+  `type`, as `get_type` shows them, so it stays a plain file and an import
+  records the same origin; it never becomes a preset by accident), or
+  `preset` (a preset's own type: the file names the preset and version at the
+  top, so importing it where the app does not ship that preset installs the
+  read-only preset). A machine builder turns the export of a copy into a
+  preset file by adding `preset` and `preset_version` at the top (the origin
+  inside `type` is then dropped, with a warning).
+
+**`import_type`** (`file`, `dry_run`, `confirm`, `configured_by`) always
+answers with `result`:
+
+| `result` | Meaning |
+|---|---|
+| `would_write` | dry run: valid; the response is `put_type`'s (or the loader's) with `type_changes`, `datapoints`, `affected_assets` and the machines the change reaches |
+| `written` | the type was created or changed |
+| `unchanged` | the stored type says exactly this already |
+| `ignored` | a preset file whose version is not newer than the stored one (`older_version`, `stored_preset_version`; a same version with other content has `same_version_differs`) |
+| `refused` | `ok: false` with `code` and `problems`; nothing was written |
+
+- **A plain file** (no preset name) is written under its ids like
+  `put_type`. A new type is written at once. A stored type of the same id
+  is overwritten only by a call that names the `confirm` of a dry run
+  (`needs_confirmation: true`): the token fingerprints that file and the
+  change the dry run showed (changes and reached machines), so a changed
+  file, or a type changed meanwhile, is refused again with `confirm`
+  and the new reach (`confirmation_required`). The file's id must be a
+  UUID (what `export_type` gives); a deleted type of that id is revived.
+- **A preset file** goes through `write_preset_type`
+  (`configured_by` `preset_file`, `IMPORTED_PRESET_LABEL`: any label but
+  `agent` and `board` marks a preset's own row, so the tables need no
+  column and the tools and boards treat it like a bundled preset; the label
+  tells imported from bundled rows). A new preset is written at once. A
+  newer version replaces the preset's rows (machines on the preset's type
+  follow; a version that would break one is refused with the reach) and
+  needs the same `confirm` as an overwrite; copies are never touched and
+  `outdated_copies` names those made from an older version. An older or the
+  same version changes nothing (`ignored`): unlike the app's own loader,
+  an import does not rewrite the rows of the same version.
+- **Refusals.** `invalid_value` (not a type file, unknown keys, ...),
+  `limit_exceeded` (too large), `bundled_preset` (the file's preset name or
+  type id is one `bundled_presets` names: the app would write it back at its
+  next start), `preset` (a plain file whose id is a preset's own type; a
+  preset file whose id is a user's type or copy, or belongs to another
+  preset), `already_exists` (the type name belongs to another type id: an
+  import never merges by name), `confirmation_required`, and what
+  `put_type` and `write_preset_type` refuse (`validation_error` with
+  `failing_assets`).
+- **Origin.** A plain file may record where a copy came from (`preset`,
+  `preset_version` inside `type`): written for a new type, and for a stored
+  type its own record is kept (a warning names a different claim). The file
+  is a claim; nothing checks that the preset exists here.
+- **Locks.** `import_type` takes the registration's lock itself; it is not
+  wrapped as a mutating operation (`write_preset_type` takes the same lock).
+
 ### An asset's own datapoints
 
 `create_asset` (and `create_asset_with_connection`) take `datapoints`, and
@@ -641,7 +752,7 @@ collector_core 5 stay as they are):
 
 | Row | `preset`, `preset_version` | `configured_by` | The tools |
 |---|---|---|---|
-| **A preset's own type**, loaded by the app | the preset and the version loaded | `preset` (anything but `agent` and `board`) | read it; `put_type` and `delete_type` refuse it (`code: preset`) |
+| **A preset's own type**, loaded by the app | the preset and the version loaded | `preset` (anything but `agent` and `board`; `preset_file` for a preset imported with `import_type`) | read it; `put_type` and `delete_type` refuse it (`code: preset`) |
 | **A copy of a preset**, made with `copy_type` | the preset and the version it was **made from** | `agent` or `board` | like any user type |
 
 `config_core.model_rows.is_preset_row(row)` and `is_preset_copy(row)` are
@@ -678,9 +789,9 @@ safe choice for a preset's versions.
 
 #### Loading a preset: `write_preset_type`
 
-Who loads preset rows into a project, the gateway at its start or the
-assistant on request, is open until WP-5.2 (decisions C9 and D13). The
-seam is a plain function for the app's own code, not a registered tool, so
+Who loads preset rows is the app's decision (an app's gateways at start,
+decided in the Industrial Collector on 2026-12-09; files the assistant
+imports through `import_type`, 3.3). The seam is a plain function for the app's own code, not a registered tool, so
 either can call it: a gateway at its start, or a tool handler the app
 wraps around it.
 
@@ -949,7 +1060,8 @@ dict tells it how to recover). Envelope:
            protected_column | invalid_value | secret_rejected |
            limit_exceeded | validation_error | conflict | link_error |
            write_failed | internal_error
-           (asset-model tools also: other_gateway | in_use | preset),
+           (asset-model tools also: other_gateway | in_use | preset |
+           bundled_preset | confirmation_required),
  "problems": [...], "warnings": [...], "ignored": [...],
  "suggestions": [...], "hint": "..."}
 ```
@@ -1454,6 +1566,17 @@ Semver is judged by the app- and agent-facing contract:
 - **MINOR** — new optional response fields, parameters, tools or topics,
   and inputs accepted that were refused before (3.1: ids in upper or mixed
   case given explicitly).
+
+**3.3.0** (minor, nothing 3.2.0 accepts is refused, no response field
+removed or renamed): types as files (see [Types as
+files](#types-as-files-export_type-and-import_type)). New tools
+`export_type` on `app_asset_types.export` and `import_type` on
+`app_asset_types.import` (default topics: an app that offers every
+registered topic declares them), the optional `bundled_presets` of
+`register_asset_model_tools`, the codes `bundled_preset` and
+`confirmation_required`, and `parse_type_file`, `type_content_hash`,
+`MAX_FILE_BYTES` and `IMPORTED_PRESET_LABEL` in the package. `write_preset_type`
+is unchanged.
 
 **3.2.0** (minor, nothing 3.1.0 accepts is refused, no response field
 removed or renamed): preset types and their copies (see [Presets and their
