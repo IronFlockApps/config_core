@@ -13,7 +13,7 @@ list with the same rules, without a store.
 See README.md for the full contract.
 """
 
-__version__ = "3.0.0"
+__version__ = "3.1.0"
 
 from .collector import (
     RECOMMENDED_PROMPT_GUIDANCE,
