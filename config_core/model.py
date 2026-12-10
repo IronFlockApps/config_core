@@ -132,8 +132,12 @@ class ModelConfig:
                  validate_datapoint=None, secret_columns=(),
                  name_pattern=ASSET_NAME_PATTERN, max_connections=200,
                  max_assets=1000, max_types=500, bundled_presets=None,
-                 import_namespaces=(), export_namespace=None):
+                 import_namespaces=(), export_namespace=None,
+                 address_params_as_text=False):
         self.bundled_presets = bundled_presets
+        # 3.6: store an asset's address_params as the text users type on the
+        # board (db=11, unit=3) instead of a JSON object; both are read.
+        self.address_params_as_text = bool(address_params_as_text)
         # 3.4: the file namespaces import_type may read a stored type file
         # from (none: a stored file is refused), and the one export_type_file
         # stores an exported file in (None: no such tool).
@@ -2606,7 +2610,7 @@ async def _resolve_refs(store, cfg, snap, candidate, asset_id, pending_connectio
     return connection, type_row, warnings
 
 
-def _coerce_asset(clean):
+def _coerce_asset(clean, cfg=None):
     problems = []
     if "enabled" in clean and clean["enabled"] is not None:
         flag, problem = _coerce_bool(clean["enabled"])
@@ -2617,6 +2621,8 @@ def _coerce_asset(clean):
     if "address_params" in clean:
         params, found = mr.parse_address_params(clean["address_params"])
         problems += found
+        if cfg is not None and cfg.address_params_as_text and params is not None:
+            params = mr.format_address_params(params)
         clean["address_params"] = params
     if "description" in clean and clean["description"] is not None \
             and not isinstance(clean["description"], str):
@@ -2794,7 +2800,7 @@ def _check_params(asset, type_dps, own_after, before=None):
     merged = _merged_list(type_dps, own_after)
     params, _ = mr.parse_address_params(asset.get("address_params"))
     params = params or {}
-    hint = ("Set the missing parameters in address_params (e.g. {\"db\": 11}), "
+    hint = (f"Set the missing parameters in address_params (e.g. {mr.ADDRESS_PARAMS_EXAMPLE}), "
             "or fix the addresses.")
     if before is None:
         problems = mr.check_address_params(merged, params)
@@ -2835,7 +2841,7 @@ async def _plan_asset_create(store, cfg, snap, fields, asset_id, datapoints, def
     name = _check_entity_name(cfg, clean.get("name"), "asset",
                               keep=(existing or {}).get("name"))
     clean["name"] = name
-    problems = _coerce_asset(clean)
+    problems = _coerce_asset(clean, cfg)
     if problems:
         raise _Reject(_finish(_rejected("invalid_value", problems, "Fix the listed values."),
                               ignored=ignored))
@@ -3212,7 +3218,7 @@ async def update_asset(store, cfg, asset_id=None, changes=None, expected_tsp=Non
                                            keep=existing.get("name"))
         if clean["name"] != (existing.get("name") or "").strip():
             warnings += await _asset_name_check(cfg, snap, clean["name"], aid)
-    problems = _coerce_asset(clean)
+    problems = _coerce_asset(clean, cfg)
     if problems:
         raise _Reject(_finish(_rejected("invalid_value", problems, "Fix the listed values."),
                               ignored=ignored))

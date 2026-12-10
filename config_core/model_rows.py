@@ -248,7 +248,10 @@ def _compare_form(column, value):
     """The form two values of ``column`` are compared in."""
     if empty(value):
         return None
-    if column in JSON_COLUMNS or column == "address_params":
+    if column == "address_params":
+        parsed, problems = parse_address_params(value)
+        return _plain(parsed if parsed is not None and not problems else value) or None
+    if column in JSON_COLUMNS:
         parsed = json_object(value)
         return _plain(parsed if parsed is not None else value)
     if column in NUMBER_COLUMNS:
@@ -726,14 +729,92 @@ def fill_address_params(datapoint_id, row, params):
     return filled, None
 
 
+# The text form of address parameters, as users type them on the board:
+# "name=value" pairs separated by commas, semicolons or line breaks. The rule
+# mirrors collector_core.resolver.parse_address_params (copied, not imported).
+_PARAM_SEPARATORS = ",;\r\n"
+# A number in the text form; a value with a leading zero (007) stays text.
+_PARAM_NUMBER = re.compile(r"[+-]?(0|[1-9][0-9]*)(\.[0-9]+)?")
+ADDRESS_PARAMS_EXAMPLE = "db=11, unit=3"
+
+
+def _param_value(text):
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":
+        return text[1:-1]
+    if _PARAM_NUMBER.fullmatch(text):
+        return float(text) if "." in text else int(text)
+    return text
+
+
+def _split_param_pairs(text):
+    """(pairs, problem): the pairs of the text form; a value that starts with
+    a quote runs to the closing quote, separators included."""
+    pairs, current, quote, in_value = [], "", None, False
+    for char in text:
+        if quote:
+            current += char
+            if char == quote:
+                quote = None
+            continue
+        if char in _PARAM_SEPARATORS:
+            pairs.append(current)
+            current, in_value = "", False
+            continue
+        if in_value and char in "\"'" and not current.split("=", 1)[1].strip():
+            quote = char
+        if char == "=":
+            in_value = True
+        current += char
+    if quote:
+        return [], f"address_params: a quote in '{current.strip()}' is not closed"
+    pairs.append(current)
+    return [pair.strip() for pair in pairs if pair.strip()], None
+
+
+def _params_from_text(text):
+    """(params_or_None, problems) of the text form ``db=11, unit=3``."""
+    pairs, problem = _split_param_pairs(text)
+    if problem:
+        return None, [problem]
+    parsed = {}
+    for pair in pairs:
+        name, equals, value = pair.partition("=")
+        name, value = name.strip().lower(), value.strip()
+        if not equals or not name:
+            return None, [f"address_params: '{pair}' is not a name=value pair; write them as "
+                          f"{ADDRESS_PARAMS_EXAMPLE}"]
+        if not value:
+            return None, [f"address_params: {name} has no value"]
+        if name in parsed:
+            return None, [f"address_params: {name} is given twice"]
+        parsed[name] = _param_value(value)
+    return parsed, []
+
+
 def parse_address_params(value):
-    """(params_or_None, problems): a JSON object of text and number values
-    with names of lower-case letters, digits and underscores."""
+    """(params_or_None, problems): an asset's address parameters from either
+    way they are written -- the text users type (``db=11, unit=3``: pairs
+    separated by commas, semicolons or line breaks, a quoted value taken as
+    it is, a number without a leading zero a number, names in lower case)
+    or a JSON object (``{"db": 11}``, an object or its JSON text). Names are
+    lower-case letters, digits and underscores; values text or numbers.
+    Mirrors collector_core's ``parse_address_params``, so the tools read a
+    row as the gateway does."""
     if value is None:
         return None, []
-    parsed = value if isinstance(value, dict) else json_object(value)
+    if isinstance(value, dict):
+        parsed = value
+    elif isinstance(value, str) and not value.strip().startswith("{"):
+        if not value.strip():
+            return {}, []
+        parsed, problems = _params_from_text(value)
+        if parsed is None:
+            return None, problems
+    else:
+        parsed = json_object(value)
     if parsed is None:
-        return None, ["address_params must be an object of name: value, e.g. {\"db\": 11}"]
+        return None, [f"address_params must be name=value pairs such as {ADDRESS_PARAMS_EXAMPLE} "
+                      "(or an object of name: value)"]
     problems, result = [], {}
     for name, item in parsed.items():
         name = str(name)
@@ -748,6 +829,22 @@ def parse_address_params(value):
             continue
         result[name] = item
     return result, problems
+
+
+def format_address_params(params):
+    """Address parameters as users write them, ``db=11, unit=3``; a value
+    that would not read back as it is gets quotes. Mirrors collector_core's
+    ``format_address_params``."""
+    parts = []
+    for name, item in (params or {}).items():
+        text = str(int(item)) if isinstance(item, float) and item.is_integer() else str(item)
+        if isinstance(item, str) and (
+                text != text.strip() or not text or _PARAM_NUMBER.fullmatch(text)
+                or any(c in text for c in ",;\r\n\"'")):
+            quote = "'" if '"' in text else '"'
+            text = f"{quote}{text}{quote}"
+        parts.append(f"{name}={text}")
+    return ", ".join(parts)
 
 
 # --------------------------------------------------------------- documents

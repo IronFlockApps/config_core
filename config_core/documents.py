@@ -329,7 +329,8 @@ def datapoint_context(level, datapoint_id, merged, asset_type_id=None, asset=Non
     asset_level = level == "asset"
     resolved = None
     if asset_level and asset is not None:
-        params = mr.json_object(asset.get("address_params")) or {}
+        params, _ = mr.parse_address_params(asset.get("address_params"))
+        params = params or {}
         resolved, _ = mr.fill_address_params(datapoint_id, merged, params)
     return {
         "level": level,

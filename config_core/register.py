@@ -245,7 +245,7 @@ async def register_asset_model_tools(ironflock, *, connection_columns=(),
                                      max_connections=200, max_assets=1000,
                                      max_types=500, device_key=None,
                                      bundled_presets=None, import_namespaces=(),
-                                     export_namespace=None):
+                                     export_namespace=None, address_params_as_text=False):
     """Register the asset-model tools (collector_core >= 4.0 tables:
     ``connections``, ``asset_types``, ``asset_type_datapoints``,
     ``asset_instances``, ``asset_datapoints``; ``resolved_datapoints`` and
@@ -303,6 +303,12 @@ async def register_asset_model_tools(ironflock, *, connection_columns=(),
       exported file in (it must accept ``application/yaml``). The tool, on
       ``FILE_TOPICS["export_type_file"]``, is registered only when this is
       set; ``topics`` may rename or drop it like the others.
+
+    ``address_params_as_text`` (3.6): the tools write an asset's
+    ``address_params`` as the text users type on the board (``db=11,
+    unit=3``) instead of a JSON object. They read both forms either way;
+    only a gateway on collector_core 5.2 or later reads the text, so an app
+    sets it together with that pin.
     """
     merged = dict(MODEL_TOPICS)
     if export_namespace:
@@ -330,6 +336,7 @@ async def register_asset_model_tools(ironflock, *, connection_columns=(),
             max_connections=max_connections, max_assets=max_assets,
             max_types=max_types, bundled_presets=bundled_presets,
             import_namespaces=import_namespaces, export_namespace=export_namespace,
+            address_params_as_text=address_params_as_text,
         )
         return store, model_handlers(store, cfg)
 

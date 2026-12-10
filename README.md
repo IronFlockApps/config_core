@@ -436,8 +436,9 @@ that reason any more):
 `enabled`, `demo_mode` and the app's columns; created with
 `collect_interval: 5`, `enabled: true`, `demo_mode: false` unless given. An
 asset: `name`, `asset_type_id`, `connection_id`,
-`address_params` (an object of text and number values, names of lower-case
-letters, digits and underscores), `description`, `enabled` (created
+`address_params` (`db=11, unit=3`, or an object of text and number values;
+names of lower-case letters, digits and underscores; stored as the object, or as
+the text with `address_params_as_text`), `description`, `enabled` (created
 `true`). Updates send only what changes, and write only the changed columns.
 
 **`configured_by`.** "agent" unless the call says `configured_by: "board"`
@@ -1781,6 +1782,22 @@ Semver is judged by the app- and agent-facing contract:
 - **MINOR** — new optional response fields, parameters, tools or topics,
   and inputs accepted that were refused before (3.1: ids in upper or mixed
   case given explicitly).
+
+**3.6.0** (minor, nothing 3.5.0 accepts is refused, no response field
+removed or renamed, no signature changed; inputs are accepted that were
+refused before): an asset's `address_params` may be the text users type,
+`db=11, unit=3` (pairs separated by commas, semicolons or line breaks; a
+quoted value is kept as it is; a number without a leading zero is a
+number; names in lower case), next to the JSON object as before.
+`model_rows.parse_address_params` reads both, mirroring collector_core's
+parser, and `model_rows.format_address_params` writes the text. The new
+keyword `address_params_as_text` of `register_asset_model_tools` (default
+`False`, so nothing changes for an app that does not pass it) makes the
+tools store the text form; set it together with a collector_core pin that
+reads it. The hints and problems about address parameters now give the
+example as `db=11, unit=3`, and two values that differ only in form (the
+text and the object of the same pairs) compare as equal in deviations.
+Needed by the Industrial Collector, whose board takes the pairs as text.
 
 **3.5.0** (minor, nothing 3.4.0 accepts is refused, no response field
 removed or renamed, no signature changed; inputs are accepted that were
