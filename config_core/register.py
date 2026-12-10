@@ -261,7 +261,9 @@ async def register_asset_model_tools(ironflock, *, connection_columns=(),
     * ``validate_connection(config, existing) -> (config, problems)`` --
       sync or async, the contract of ``register_asset_tools``' validate:
       ``config`` is the full candidate connection row, ``existing`` the
-      stored row or None. Return the (normalized) row or the problems.
+      stored row or None. Return the (normalized) row or the problems. The
+      connection may be another gateway's (``config["gateway_id"]``): the
+      hook judges the row, never the gateway it runs on.
     * ``validate_datapoint(datapoint, context) -> (datapoint, problems)`` --
       sync or async, called for every datapoint row a tool writes, of a type
       or of an asset. ``datapoint`` holds the columns of the row (the core's

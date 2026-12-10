@@ -222,22 +222,112 @@ raises, like the other entry points. It can run next to
 
 ### Which gateway, which rows
 
-The RPC URIs are device-scoped, so every call runs on one gateway. Types
-and assets belong to the project (an asset has no `gateway_id`; it reaches
-its gateway through its connection), connections to a gateway:
+The RPC URIs are device-scoped, so every call runs on one gateway, and only
+on one that is online. Types and assets belong to the project (an asset has
+no `gateway_id`; it reaches its gateway through its connection), connections
+to a gateway:
 
 - **Reads** are project-wide: `list_connections` shows this gateway's
   connections (`all_gateways: true` shows all), the other lists show
   everything.
 - **Connections** are created on the gateway the call runs on
-  (`gateway_id` = its device key) and changed or deleted only through that
-  gateway. Moving a connection to another gateway is a board action;
-  `gateway_id` is refused unless it echoes this gateway.
-- **Assets** are changed through the gateway of their connection: an asset
-  whose connection, before or after the change, is on another gateway is
-  refused with `other_gateway` and the gateway named. An asset without a
-  connection (nothing collects it yet) can be changed anywhere.
+  (`gateway_id` = its device key). They are **changed and deleted through
+  any gateway** (since 3.5, see below): `update_connection` and
+  `delete_connection` take a connection of another gateway as they take
+  their own. The connection keeps its `gateway_id`; a tool never writes
+  that column of a connection that exists. Moving a connection to another
+  gateway is a board action: `gateway_id` in `changes` is refused
+  (`protected_column`) unless it echoes the connection's own gateway.
+- **Assets** are created, changed and deleted through any gateway,
+  whichever gateway their connection is on. `connection_id` may name a
+  connection of any gateway, also when it changes: an asset moved between
+  the connections of two gateways is let go by one and taken over by the
+  other, as collector_core does it for a row a board form saved.
 - **Types** can be written through any gateway.
+
+#### A change for a connection of another gateway
+
+Why it is allowed: a call can only run on a gateway that is online, and the
+connection's own gateway may be the one that is not. The tables are the
+project's, a board form writes any gateway's rows without asking a
+gateway, and a gateway applies the rows that name it when it is online. The
+tools do the same. No gateway knows whether another one is online
+(`gateway_registry` has no heartbeat), so the rule does not depend on it.
+
+What the caller gets: every response that writes, and its dry run, carries
+`applies_elsewhere` when another gateway than the one the call ran on has
+to apply the change:
+
+```
+"applies_elsewhere": {
+  "gateway_ids": [12],        # who applies the change (two for an asset moved
+                              # between two other gateways; [] for a connection
+                              # that names no gateway): the device keys a
+                              # call is addressed with
+  "gateways": [{"gateway_id": 12, "name": "Hall 2 PC"}],
+                              # the same gateways with the name users know
+                              # them by (null when the gateway has none)
+  "called_on": 11,            # the gateway the call ran on
+  "note": "Connection 'Press line' belongs to gateway 12, and this call ran
+           on gateway 11. The change is saved in the table: gateway 12
+           restarts the connection's session with the new settings when it
+           is online (no gateway can tell whether another one is).",
+  "not_checked": ["whether gateway 12 reaches the device with these settings:
+                   ...", "the result: live_status and resolved_datapoints are
+                   written by gateway 12 and stay as they are until it is
+                   online, so get_asset cannot confirm the change now"]
+}
+```
+
+The `hint` says the same in sentences (the note, `Not checked: ...`, and
+"Tell the user that gateway 'Hall 2 PC' (12) applies the change when it is
+online"), in place of the hints that ask for a read-back a few seconds
+later; the toast of the change ends with "Gateway 'Hall 2 PC' applies it
+when it is online.". A response for a connection of the gateway the call
+ran on is unchanged and has no such field.
+
+Users know a gateway by its name, not by its device key. The name is the
+`gateway_name` of the gateway's live row in `gateway_registry` (the row a
+collector_core gateway writes at its start, key `gateway_id`), read once
+per call and only when another gateway applies the change. The toast, which
+users read, says the name alone; the texts for the assistant say the name
+with the device key in brackets, because a call is addressed with the key:
+the "Tell the user" sentence, the hints of `get_connection` and `get_asset`
+for another gateway's connection ("It belongs to gateway 'Hall 2 PC'
+(12): ..."), the refusal of a `gateway_id` change and the undo sentence of
+`delete_connection`. `note` and `not_checked` name gateways by their key. A
+gateway without a live row or without a name there, and a registry that
+cannot be read, give the key alone ("Gateway 12 applies it when it is
+online.", `"name": null`); the read never fails a tool.
+
+What is checked, and what cannot be. Everything the tools check, they check
+on rows, so it runs unchanged for another gateway's connection: names,
+references, values, address parameters, `in_use`, `expected_tsp`, the secret
+rules and both hooks (with the connection row as it is, its own `gateway_id`
+included). What depends on a gateway is decided as follows:
+
+| Depends on the gateway | For a connection of another gateway |
+|---|---|
+| The connection's name is unique per gateway | checked among the connections of the connection's own gateway |
+| `gateway_id` of the written row | the stored one is kept; `ModelStore` refuses to append any other gateway's id than its own, so no tool can move a connection |
+| A name instead of an id | this gateway's connection first, else the one live connection of that name; a name several connections have is refused (`invalid_value`, `matches`) |
+| The cap `max_connections` | applies where a connection is created, so not here |
+| Whether the gateway reaches the device as the row now says | cannot be checked: `not_checked` says so when the change touches an app column or leaves demo mode. The tools probe nothing themselves; an app's probe run through another gateway would describe the wrong network |
+| The app's rules (`validate_connection`, `validate_datapoint`) | run as they are, on rows; `not_checked` says that they are those of the app version on the gateway of the call when an app column changes |
+| What the gateway found on the device (`set_asset_datapoints` matches entries against `resolved_datapoints`) | the list the connection's gateway wrote when it last ran is used, never this gateway's; `not_checked` says so, with the number of rows |
+| The read-back of the write (`verified`) | unchanged: it reads the table |
+| The effect (`live_status`, `resolved_datapoints`, "verify with get_asset in ~15 seconds") | cannot be confirmed: `not_checked` says so, and the hint does not ask for it |
+
+A hook is therefore called for connections this gateway does not serve. It
+has to judge the row and nothing else: a check that needs the gateway
+itself (a serial port that exists, a host that answers) would judge another
+gateway's connection by this gateway's facts, and a hook has no way to say
+what it left out. Such a check belongs in a tool of the app that runs on
+the connection's own gateway.
+
+Still refused, as before: creating a connection for another gateway
+(`create_connection` and `create_asset_with_connection` with another
+`gateway_id`: `protected_column`), and changing `gateway_id`.
 
 ### Ids and names
 
@@ -247,7 +337,9 @@ its gateway through its connection), connections to a gateway:
   and stored in its canonical lower-case form. Giving the id of a deleted
   row revives it (its stale columns are nulled). A tool that addresses one
   connection, type or asset (and the `connection_id` and `asset_type_id`
-  references) also takes the exact name of a live one (connections: this gateway's first); the list filters take ids.
+  references) also takes the exact name of a live one (connections: this
+  gateway's first; a name several live rows have is refused with their ids
+  in `matches`); the list filters take ids.
 - **Datapoints:** a short readable id, made from the name when the
   datapoint is created and never changed afterwards; renaming changes
   `name` only. The rule (`datapoint_id_from_name`): ä/ö/ü/ß are spelled out
@@ -323,10 +415,12 @@ contract](#response-contract). Writes that change several rows return
 `verified` (every row read back), `rows_written`, and `superseded` /
 `unverified_rows` when some could not be confirmed. A failed append stops
 the call: `status: failed`, `code: write_failed`, with `written` and
-`not_written` (table and key of each row). Codes added by these tools:
+`not_written` (table and key of each row). A change another gateway applies
+carries `applies_elsewhere` ([above](#a-change-for-a-connection-of-another-gateway)).
+Codes added by these tools (`other_gateway`, the refusal of a change to
+another gateway's connection up to 3.4, is gone: nothing is refused for
+that reason any more):
 
-- `other_gateway` — the connection (or the asset's connection) belongs to
-  another gateway; call the tool with that gateway's `device_key`.
 - `in_use` — a delete that would leave rows pointing at nothing (below).
 - `preset` — a change to a preset type; since 3.3 also an import that would
   replace a user's type with a preset, or a preset's type with a plain file.
@@ -364,8 +458,8 @@ A rejection names the `part` (`connection` or `asset`) at fault.
 What can be checked without the device is checked before anything is
 written:
 
-- the connection exists, is live and on this gateway; the type exists and
-  is live;
+- the connection exists and is live (on whichever gateway); the type exists
+  and is live;
 - **address parameters**: the asset's list as the gateway will merge it
   (the type's rows, the asset's own rows over them) needs every `{name}`
   placeholder in `address` and in the top-level text values of `protocol`
@@ -477,6 +571,11 @@ async def validate_datapoint(datapoint, context):  # sync also accepted
 Both follow the contract of `register_asset_tools`' validate: return the
 (normalized) value with no problems, or the problems as strings (all at
 once); raising rejects with the message; no valid value means no write.
+Both are called for connections of other gateways too (`config["gateway_id"]`
+and `context["connection"]["gateway_id"]` name the connection's own), so
+they judge rows, never the gateway they run on (see [A change for a
+connection of another
+gateway](#a-change-for-a-connection-of-another-gateway)).
 
 `validate_datapoint` gets the row being written: the core columns `name`,
 `unit`, `data_type`, `scale`, `semantic`, `values`, `description`,
@@ -1176,8 +1275,8 @@ dict tells it how to recover). Envelope:
            protected_column | invalid_value | secret_rejected |
            limit_exceeded | validation_error | conflict | link_error |
            write_failed | internal_error
-           (asset-model tools also: other_gateway | in_use | preset |
-           bundled_preset | confirmation_required),
+           (asset-model tools also: in_use | preset | bundled_preset |
+           confirmation_required),
  "problems": [...], "warnings": [...], "ignored": [...],
  "suggestions": [...], "hint": "..."}
 ```
@@ -1682,6 +1781,34 @@ Semver is judged by the app- and agent-facing contract:
 - **MINOR** — new optional response fields, parameters, tools or topics,
   and inputs accepted that were refused before (3.1: ids in upper or mixed
   case given explicitly).
+
+**3.5.0** (minor, nothing 3.4.0 accepts is refused, no response field
+removed or renamed, no signature changed; inputs are accepted that were
+refused before): a connection of another gateway, and the assets on it, are
+changed and deleted through whichever gateway the call runs on (see [A
+change for a connection of another
+gateway](#a-change-for-a-connection-of-another-gateway)). Before, the
+assistant could not touch a connection whose gateway was offline, because a
+call runs on the gateway it is addressed to, and users had to do it on the
+board. `update_connection` and `delete_connection` take any gateway's
+connection, keep its `gateway_id` and check its name among its own
+gateway's connections; `create_asset`, `update_asset`,
+`set_asset_datapoints` and `delete_asset` take an asset on any gateway's
+connection, and `connection_id` may name one (also when it moves the asset
+between gateways). The responses of such a change, dry runs included, gain
+the optional field `applies_elsewhere` (`gateway_ids`, `gateways`,
+`called_on`, `note`, `not_checked`), their hint says who applies the change
+and what was not checked, and the toast names the
+gateway by its name from `gateway_registry` (by its device key when it has
+none). The code `other_gateway` is no
+longer returned. A name that several live rows have is refused with
+`invalid_value` and `matches` (it was `not_found` with the same name as a
+suggestion). `create_connection` reviving a deleted connection of another
+gateway warns that it creates it on the gateway of the call. Unchanged:
+connections are created only on the gateway of the call, and `gateway_id`
+is never changed by a tool. Apps: see each app's wrapper and prompt; a
+prompt that tells the assistant to use a connection's own gateway and
+expects `other_gateway` has to change with this version.
 
 **3.4.0** (minor, nothing 3.3.0 accepts is refused, no response field
 removed or renamed): type files in the app's file storage (see

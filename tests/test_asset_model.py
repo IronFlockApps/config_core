@@ -246,12 +246,15 @@ async def test_update_connection_writes_the_diff():
     assert len(writes(fake)) == 1
 
 
-async def test_update_connection_of_another_gateway_is_refused():
+async def test_update_connection_of_another_gateway_keeps_its_gateway():
+    # tests/test_other_gateway.py has the whole rule
     fake, _, _, h = make()
     cid = seed_connection(fake, "PLC 9", gateway_id=OTHER_GATEWAY)
     response = check(await h["update_connection"](
         connection_id=cid, changes={"host": "x"}))
-    assert response["code"] == "other_gateway"
+    assert response["status"] == "applied", response
+    assert response["applies_elsewhere"]["gateway_ids"] == [OTHER_GATEWAY]
+    assert fake.latest("connections", connection_id=cid)["gateway_id"] == OTHER_GATEWAY
 
 
 async def test_update_connection_expected_tsp_conflict():
@@ -569,10 +572,6 @@ async def test_asset_references_must_exist():
     response = check(await h["create_asset"](fields={
         "name": "Packer 1", "asset_type_id": str(uuid.uuid4())}))
     assert response["code"] == "not_found"
-    other = seed_connection(fake, "PLC 9", gateway_id=OTHER_GATEWAY)
-    response = check(await h["create_asset"](fields={
-        "name": "Packer 1", "connection_id": other}))
-    assert response["code"] == "other_gateway"
     response = check(await h["create_asset"](fields={
         "name": "Packer 1", "address_params": {"DB": 1}}))
     assert response["code"] == "invalid_value"
@@ -693,15 +692,17 @@ async def test_update_asset_checks_params_when_the_type_changes():
     assert response["status"] == "no_change"
 
 
-async def test_assets_on_another_gateway_are_refused():
+async def test_assets_on_another_gateway_are_changed_for_that_gateway():
+    # tests/test_other_gateway.py has the whole rule
     fake, _, _, h = make()
     other = seed_connection(fake, "PLC 9", gateway_id=OTHER_GATEWAY)
     seed(fake, "asset_instances", asset_id="a9", name="Far", connection_id=other)
     for op, kwargs in (("update_asset", {"changes": {"description": "x"}}),
-                       ("delete_asset", {}),
-                       ("set_asset_datapoints", {"datapoints": [{"name": "A"}]})):
+                       ("set_asset_datapoints", {"datapoints": [{"name": "A"}]}),
+                       ("delete_asset", {})):
         response = check(await h[op](asset_id="a9", **kwargs))
-        assert response["code"] == "other_gateway", op
+        assert response["ok"] is True, (op, response)
+        assert response["applies_elsewhere"]["gateway_ids"] == [OTHER_GATEWAY], op
 
 
 async def test_set_asset_datapoints_partial_and_replace():

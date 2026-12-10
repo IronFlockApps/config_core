@@ -9,9 +9,16 @@ verification, secret hygiene and toasts as the ``assets`` tools in
   tools generate the id when the caller gives none; a datapoint gets a short
   readable id made from its name (``model_rows.datapoint_id_from_name``).
 * Types and assets belong to the project, connections to a gateway. A tool
-  call is addressed to one gateway (``device_key``), and a gateway's tools
-  change only that gateway's connections and the assets on them; types and
-  assets without a connection can be changed through any gateway.
+  call is addressed to one gateway (``device_key``) and runs there. A
+  connection is created on the gateway the call runs on; it is changed and
+  deleted through any gateway, and so are the assets on it, because the
+  call can only run on a gateway that is online and the connection's own may
+  not be. The connection keeps its ``gateway_id``, and that gateway applies
+  the change when it is online, as it applies a row a board form saved. The
+  response then carries ``applies_elsewhere``: which gateway applies the
+  change, by its device key and by the name users know it by
+  (``gateway_registry``, ``_named``), and what this call could not check
+  for it (``_elsewhere``). The toast names that gateway by its name.
 * ``configured_by`` is stamped on every row: "agent" by default, "board"
   when a board widget calls the tool with ``configured_by: "board"``.
 
@@ -205,6 +212,33 @@ class _Snapshot:
     def __init__(self, store):
         self.store = store
         self._cache = {}
+        self._gateway_names = None
+
+    async def gateway_names(self):
+        """``{device key: name}`` of the gateways as they registered
+        (``gateway_registry``: the row a gateway writes at its start; live
+        rows with a name). Read once, and only to say a gateway's name to
+        users: a failed or empty read gives ``{}`` and never fails a tool,
+        the texts then name the gateway by its device key."""
+        if self._gateway_names is None:
+            names = {}
+            try:
+                rows, err = await self.store.read(GATEWAYS)
+                if err is None:
+                    latest = {}
+                    for row in sorted(rows, key=lambda r: str(r.get("tsp") or "")):
+                        key = _gateway_key(row.get("gateway_id"))
+                        if key is not None:
+                            latest[key] = row
+                    for key, row in latest.items():
+                        name = row.get("gateway_name")
+                        if not row.get("deleted") and isinstance(name, str) and name.strip():
+                            names[key] = name.strip()[:GATEWAY_NAME_SHOWN]
+            except Exception as e:
+                print(f"config_core: gateway names not read ({type(e).__name__})")
+                names = {}
+            self._gateway_names = names
+        return self._gateway_names
 
     async def rows(self, table, **equals):
         key = (table, tuple(sorted(equals.items())))
@@ -286,6 +320,8 @@ def _find(rows, column, ref, noun, tool, prefer=None):
         named = [r for r in named if prefer(r)] or named
     if len(named) == 1:
         return named[0]
+    if len(named) > 1:
+        _ambiguous(noun, column, ref, named)
     names = sorted({r.get("name") for r in _live(rows) if r.get("name")})
     suggestions = _suggest(ref, names)
     _reject(
@@ -459,6 +495,193 @@ async def _hook_or_pass(hook, value, *args, what):
 def _on_this_gateway(store, connection):
     return connection is not None and _same_gateway(connection.get("gateway_id"),
                                                     store.device_key)
+
+
+# ------------------------------------------- a connection of another gateway
+
+def _gateway_key(value):
+    """A ``gateway_id`` as the device key it is, or None for none."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _gateway_label(connection):
+    key = _gateway_key((connection or {}).get("gateway_id"))
+    return f"gateway {key}" if key is not None else "no gateway"
+
+
+# The table the gateways register in (collector_core; key gateway_id, with
+# gateway_name and deleted), and how much of a name a text shows.
+GATEWAYS = "gateway_registry"
+GATEWAY_NAME_SHOWN = 80
+
+
+def _said(key, name):
+    """A gateway as a text for the assistant names it: by the name users
+    know it by, with its device key (which a call is addressed with) in
+    brackets; by the key alone when it has no name."""
+    return f"gateway '{name}' ({key})" if name else f"gateway {key}"
+
+
+async def _gateway_said(snap, connection):
+    """``_gateway_label`` with the gateway's name: "gateway 'Hall 2 PC'
+    (12)", "gateway 12" when the registry has no name for it, "no
+    gateway"."""
+    key = _gateway_key((connection or {}).get("gateway_id"))
+    if key is None:
+        return "no gateway"
+    return _said(key, (await snap.gateway_names()).get(key))
+
+
+async def _named(snap, elsewhere):
+    """``elsewhere`` (see ``_elsewhere``) with ``gateways``: the gateways of
+    ``gateway_ids`` with their names, ``[{"gateway_id", "name"}]`` (name
+    None when the registry has none). The hint and the toast say the name."""
+    if not elsewhere:
+        return elsewhere
+    names = await snap.gateway_names()
+    return {"gateway_ids": elsewhere["gateway_ids"],
+            "gateways": [{"gateway_id": key, "name": names.get(key)}
+                         for key in elsewhere["gateway_ids"]],
+            **{k: v for k, v in elsewhere.items() if k != "gateway_ids"}}
+
+
+def _is_elsewhere(store, connection):
+    """Whether ``connection`` is a live connection that another gateway than
+    the one this call runs on applies (or none: a row that names no gateway).
+    Not for a missing or deleted connection: nothing collects through it."""
+    return connection is not None and not connection.get("deleted") \
+        and not _on_this_gateway(store, connection)
+
+
+# What a call cannot check for a connection of another gateway, in the
+# sentences the response lists under ``not_checked``.
+def _unchecked_reach(connection):
+    gateway = _gateway_names([connection])
+    return (f"whether {gateway} reaches the device with these settings: nothing was "
+            "probed, and a probe or scan through another gateway says nothing about "
+            f"the network and hardware of {gateway}")
+
+
+def _unchecked_version(store, connection):
+    return (f"the app version on {_gateway_names([connection])}: the settings were "
+            f"checked with the rules of the version on gateway {store.device_key}")
+
+
+def _unchecked_result(connections):
+    several = len(_gateway_keys(connections)) > 1
+    return (f"the result: live_status and resolved_datapoints are written by "
+            f"{_gateway_names(connections)} and stay as they are until "
+            f"{'they are' if several else 'it is'} online, so get_asset cannot confirm "
+            "the change now")
+
+
+def _gateway_keys(connections):
+    return sorted({k for k in (_gateway_key((c or {}).get("gateway_id"))
+                               for c in connections) if k is not None})
+
+
+def _gateway_names(connections):
+    """"gateway 12" or "gateways 12 and 14" of the connections' gateways
+    ("its gateway" when none names one)."""
+    keys = _gateway_keys(connections)
+    if not keys:
+        return "its gateway"
+    if len(keys) == 1:
+        return f"gateway {keys[0]}"
+    return "gateways " + ", ".join(str(k) for k in keys[:-1]) + f" and {keys[-1]}"
+
+
+def _elsewhere(store, connections, subject, effect, not_checked=(), dry_run=False):
+    """The ``applies_elsewhere`` field of a change made for a connection of
+    another gateway, or None when ``connections`` (the connections the
+    change concerns that are not this gateway's, see ``_is_elsewhere``) is
+    empty.
+
+    ``subject`` says whose the change is ("connection 'PLC 9' belongs to
+    gateway 12"), ``effect`` what the gateway does with it, as a clause
+    ("gateway 12 closes the connection"). The field: ``gateway_ids`` (who
+    applies the change), ``called_on`` (the gateway this call ran on),
+    ``note`` (both, in sentences) and ``not_checked`` (what this call could
+    not check for those gateways, in sentences). No gateway knows whether
+    another one is online, so the note does not say that the change waits:
+    it says who applies it, and when."""
+    connections = [c for c in connections if c is not None]
+    if not connections:
+        return None
+    keys = _gateway_keys(connections)
+    if keys:
+        applies = (f"{effect}{', each' if len(keys) > 1 else ''} when it is online "
+                   "(no gateway can tell whether another one is)")
+    else:
+        applies = ("nothing applies it until the connection names a gateway (the "
+                   "board's connection form sets it)")
+    note = (f"{subject[:1].upper()}{subject[1:]}, and this call "
+            f"{'runs' if dry_run else 'ran'} on gateway {store.device_key}. "
+            f"{'Applied, the change is' if dry_run else 'The change is'} saved in the "
+            f"table: {applies}.")
+    return {"gateway_ids": keys, "called_on": store.device_key, "note": note,
+            "not_checked": [str(item) for item in not_checked]}
+
+
+def _elsewhere_hint(lead, elsewhere):
+    """A response's hint for a change another gateway applies: ``lead``,
+    the note, what was not checked, and what to tell the user (the gateway
+    by its name, its device key in brackets)."""
+    hint = f"{lead} {elsewhere['note']}"
+    if elsewhere["not_checked"]:
+        hint += " Not checked: " + "; ".join(elsewhere["not_checked"]) + "."
+    gateways = _elsewhere_gateways(elsewhere)
+    if len(gateways) == 1:
+        hint += (f" Tell the user that {_said(*gateways[0])} applies the change when "
+                 "it is online.")
+    elif gateways:
+        hint += (" Tell the user that gateways "
+                 + " and ".join(f"'{name}' ({key})" if name else str(key)
+                                for key, name in gateways)
+                 + " apply the change when they are online.")
+    return hint
+
+
+def _elsewhere_gateways(elsewhere):
+    """``[(device key, name or None)]`` of the gateways that apply the
+    change."""
+    named = {g.get("gateway_id"): g.get("name")
+             for g in (elsewhere or {}).get("gateways") or []}
+    return [(key, named.get(key)) for key in (elsewhere or {}).get("gateway_ids") or []]
+
+
+def _elsewhere_toast(elsewhere):
+    """The sentence a toast about such a change ends with. Users read it:
+    it names the gateway as they know it, by its name, and by its device
+    key only when it has none."""
+    gateways = [f"'{name}'" if name else str(key)
+                for key, name in _elsewhere_gateways(elsewhere)]
+    if not gateways:
+        return ""
+    if len(gateways) == 1:
+        return f" Gateway {gateways[0]} applies it when it is online."
+    return " Gateways " + " and ".join(gateways) + " apply it when they are online."
+
+
+def _ambiguous(noun, column, ref, rows):
+    """Reject a name several live rows have: the caller passes the id."""
+    matches = []
+    for row in rows:
+        entry = {column: row.get(column), "name": row.get("name")}
+        if "gateway_id" in row:
+            entry["gateway_id"] = row.get("gateway_id")
+        matches.append(entry)
+    where = ""
+    gateways = sorted({str(m["gateway_id"]) for m in matches if m.get("gateway_id") is not None})
+    if gateways:
+        where = f" (on gateway{'s' if len(gateways) > 1 else ''} {', '.join(gateways)})"
+    _reject("invalid_value",
+            [f"{len(matches)} {noun}s are named {ref!r}{where}"],
+            f"Pass the {column} of the one you mean (see matches).",
+            matches=matches)
 
 
 # ------------------------------------------------- the lists assets collect
@@ -641,10 +864,12 @@ def _key_of(table, row):
     return tuple(str(row.get(c)) for c in KEYS[table])
 
 
-async def _apply(store, actor, writes, what, user_what):
+async def _apply(store, actor, writes, what, user_what, elsewhere=None):
     """Append ``writes`` (a list of ``(table, payload)``) in order and read
     them back. Returns ``(summary, failure_response)``; a failed append
-    stops there and the response lists what landed before it."""
+    stops there and the response lists what landed before it. ``elsewhere``
+    (see ``_elsewhere``): the change is another gateway's to apply, and the
+    toast says so."""
     written = []
     for table, payload in writes:
         acked, err = await store.append(table, payload)
@@ -683,8 +908,10 @@ async def _apply(store, actor, writes, what, user_what):
             elif verdict != "verified":
                 unverified += 1
     if actor == "agent":
-        await store.notify(f"agent {what}", level="info",
-                           user_message=f"AI assistant {user_what}."[:500])
+        later = _elsewhere_toast(elsewhere)
+        await store.notify(f"agent {what}" + (f" ({later.strip()[:-1]})" if later else ""),
+                           level="info",
+                           user_message=f"AI assistant {user_what}."[:500 - len(later)] + later)
     summary = {"verified": not superseded and not unverified,
                "rows_written": len(written)}
     if superseded:
@@ -728,17 +955,23 @@ def _coerce_connection(cfg, fields):
     return result, problems
 
 
-async def _connection_name_check(store, cfg, snap, name, own_id):
+async def _connection_name_check(store, cfg, snap, name, own_id, gateway):
+    """A connection's name is unique among the live connections of its own
+    gateway: ``gateway``, the device key of the gateway the connection
+    belongs to (the one this call runs on for a new connection; None for a
+    row that names no gateway, which clashes with none). The same name on
+    another gateway is a warning."""
+    here = "this gateway" if gateway == store.device_key else f"gateway {gateway}"
     rows = await snap.rows(CONNECTIONS)
     clash = [
         r for r in _live(rows)
         if (r.get("name") or "").strip() == name
-        and _same_gateway(r.get("gateway_id"), store.device_key)
+        and _same_gateway(r.get("gateway_id"), gateway)
         and str(r.get("connection_id")) != str(own_id)
     ]
     if clash:
         _reject("already_exists",
-                [f"connection {name!r} already exists on this gateway"],
+                [f"connection {name!r} already exists on {here}"],
                 "Connection names are unique per gateway - choose another name, "
                 "or update the existing connection.",
                 connection=strip_platform(clash[0]))
@@ -752,16 +985,22 @@ async def _connection_name_check(store, cfg, snap, name, own_id):
                 f"gateway {row.get('gateway_id')} has a connection named {name!r} too"
             )
         elif other.casefold() == name.casefold() and \
-                _same_gateway(row.get("gateway_id"), store.device_key):
+                _same_gateway(row.get("gateway_id"), gateway):
             warnings.append(f"a similarly named connection {other!r} already exists")
     return warnings
 
 
-def _restamp_connection(cfg, store, config, connection_id, actor, candidate):
+_THIS_GATEWAY = object()
+
+
+def _restamp_connection(cfg, store, config, connection_id, actor, candidate,
+                        gateway_id=_THIS_GATEWAY):
     """The row to write from what the app's hook returned: the allowed
     columns only (a stored column nobody declared is left alone), the key
-    and the gateway forced, configured_by and tsp stamped. A column the
-    hook ADDED that is not allowed is an app bug."""
+    and the gateway forced, configured_by and tsp stamped. The gateway is
+    the one this call runs on for a new connection, and ``gateway_id``, the
+    stored one, for a connection that exists: a change never moves a
+    connection. A column the hook ADDED that is not allowed is an app bug."""
     extra = sorted(
         k for k in config
         if k not in cfg.connection_allowed and k not in candidate
@@ -780,7 +1019,7 @@ def _restamp_connection(cfg, store, config, connection_id, actor, candidate):
                  for p in problems],
                 "This is an app-side validator bug; report it.")
     row["connection_id"] = connection_id
-    row["gateway_id"] = store.device_key
+    row["gateway_id"] = store.device_key if gateway_id is _THIS_GATEWAY else gateway_id
     return _stamp(row, actor)
 
 
@@ -808,9 +1047,13 @@ async def _plan_connection_create(store, cfg, snap, fields, connection_id, actor
     name = _check_entity_name(cfg, clean.get("name"), "connection",
                               keep=(existing or {}).get("name"))
     clean["name"] = name
-    warnings = await _connection_name_check(store, cfg, snap, name, cid)
+    warnings = await _connection_name_check(store, cfg, snap, name, cid, store.device_key)
     if existing is not None:
         warnings.append(f"connection {cid} was deleted before - creating it revives the id")
+        if not _on_this_gateway(store, existing):
+            warnings.append(
+                f"it was a connection of {_gateway_label(existing)} and is created on "
+                f"gateway {store.device_key}, the gateway this call runs on")
     clean, problems = _coerce_connection(cfg, clean)
     if problems:
         raise _Reject(_finish(_rejected("invalid_value", problems, "Fix the listed values."),
@@ -909,8 +1152,10 @@ async def get_connection(store, cfg, connection_id=None):
     hint = ("To modify, call update_connection with ONLY the fields to change "
             f"and expected_tsp={row.get('tsp')!r}.")
     if not _on_this_gateway(store, row):
-        hint += (f" It belongs to gateway {row.get('gateway_id')}: change it "
-                 "through that gateway's tools.")
+        hint += (f" It belongs to {await _gateway_said(snap, row)}: call update_connection or "
+                 "delete_connection with that gateway's device_key. When that gateway "
+                 "does not answer, call them with this one's: the change is saved and "
+                 "that gateway applies it when it is online.")
     return _finish(_ok("ok", hint, found=True, connection=strip_platform(row),
                        assets=listed, _meta=_meta(row)), warnings=warnings)
 
@@ -997,18 +1242,17 @@ async def update_connection(store, cfg, connection_id=None, changes=None,
         _reject("not_found", [f"connection {cid} was deleted"],
                 "create_connection with this connection_id revives it.",
                 previous=strip_platform(existing))
-    if not _on_this_gateway(store, existing):
-        _reject("other_gateway",
-                [f"connection {existing.get('name')!r} belongs to gateway "
-                 f"{existing.get('gateway_id')}"],
-                "Call update_connection with that gateway's device_key. Moving a "
-                "connection to another gateway is done on the board.")
+    # A connection of another gateway is changed here too: the call runs on
+    # a gateway that is online, and the connection's own may not be. The row
+    # keeps its gateway, which applies the change when it is online.
+    owner = _gateway_key(existing.get("gateway_id"))
     _check_expected(expected_tsp, existing, "get_connection")
     gateway = changes.pop("gateway_id", None)
-    if gateway is not None and not _same_gateway(gateway, store.device_key):
+    if gateway is not None and (owner is None or not _same_gateway(gateway, owner)):
         _reject("protected_column",
                 ["gateway_id cannot be changed through the assistant's tools"],
-                "Moving a connection to another gateway is done on the board.")
+                f"The connection belongs to {await _gateway_said(snap, existing)}. Moving a "
+                "connection to another gateway is done on the board.")
     clean, ignored = _partition(changes, "connection_id", cid, cfg.connection_allowed)
     if gateway is not None:
         ignored.append("gateway_id")
@@ -1022,7 +1266,9 @@ async def update_connection(store, cfg, connection_id=None, changes=None,
         clean["name"] = _check_entity_name(cfg, clean["name"], "connection",
                                            keep=existing.get("name"))
         if clean["name"] != (existing.get("name") or "").strip():
-            warnings += await _connection_name_check(store, cfg, snap, clean["name"], cid)
+            # unique among the connections of the connection's own gateway
+            warnings += await _connection_name_check(store, cfg, snap, clean["name"], cid,
+                                                     gateway=owner)
     clean, problems = _coerce_connection(cfg, clean)
     if problems:
         raise _Reject(_finish(_rejected("invalid_value", problems, "Fix the listed values."),
@@ -1040,7 +1286,8 @@ async def update_connection(store, cfg, connection_id=None, changes=None,
             _rejected("validation_error", problems,
                       "Fix every listed problem and retry (dry_run first)."),
             ignored=ignored))
-    row = _restamp_connection(cfg, store, config, cid, actor, candidate)
+    row = _restamp_connection(cfg, store, config, cid, actor, candidate,
+                              gateway_id=existing.get("gateway_id"))
     allowed = cfg.connection_allowed
     changed = normalized_diff(
         {k: v for k, v in row.items() if k in allowed},
@@ -1054,26 +1301,47 @@ async def update_connection(store, cfg, connection_id=None, changes=None,
         warnings += await _connection_change_check(cfg, snap, existing, row)
     payload = {c: row.get(c) for c in changed}
     payload.update(connection_id=cid, deleted=False, configured_by=actor, tsp=row["tsp"])
+    elsewhere = None
+    if _is_elsewhere(store, existing):
+        # What only the connection's own gateway can tell: whether it
+        # reaches the device as the row now says (when the row changes how
+        # the device is reached or read) and what collecting gives.
+        not_checked = []
+        reads = set(changed) & set(cfg.connection_columns)
+        if reads or (changed.get("demo_mode") or {}).get("to") is False:
+            not_checked.append(_unchecked_reach(existing))
+        if reads:
+            not_checked.append(_unchecked_version(store, existing))
+        not_checked.append(_unchecked_result([existing]))
+        elsewhere = _elsewhere(
+            store, [existing],
+            f"connection {existing.get('name')!r} belongs to {_gateway_label(existing)}",
+            f"{_gateway_names([existing])} restarts the connection's session with the "
+            "new settings", not_checked, dry_run=dry_run)
+    elsewhere = await _named(snap, elsewhere)
+    extra = {"applies_elsewhere": elsewhere} if elsewhere else {}
     if dry_run:
-        return _finish(_ok("dry_run", "Valid - nothing was written. Show the user the "
-                           "change, then re-call with dry_run=false.",
+        hint = ("Valid - nothing was written. Show the user the change, then re-call "
+                "with dry_run=false.")
+        return _finish(_ok("dry_run", _elsewhere_hint(hint, elsewhere) if elsewhere else hint,
                            changed=True, changed_fields=changed,
-                           would_write=_preview([(CONNECTIONS, payload)])[0]["row"]),
+                           would_write=_preview([(CONNECTIONS, payload)])[0]["row"],
+                           **extra),
                        warnings=warnings, ignored=ignored)
     summary_text = ", ".join(f"{c} {v['from']!r} -> {v['to']!r}"
                              for c, v in sorted(changed.items()))
     summary, failure = await _apply(
         store, actor, [(CONNECTIONS, payload)],
         f"updated connection {row.get('name')!r}: {summary_text}",
-        f"updated connection '{row.get('name')}': {summary_text}")
+        f"updated connection '{row.get('name')}': {summary_text}", elsewhere=elsewhere)
     if failure:
         return failure
+    hint = ("Updated - the gateway restarts the connection's session with the new "
+            "settings; its assets flicker offline/online briefly.")
     return _finish(_done(
-        "applied",
-        "Updated - the gateway restarts the connection's session with the new "
-        "settings; its assets flicker offline/online briefly.",
+        "applied", _elsewhere_hint("Saved.", elsewhere) if elsewhere else hint,
         summary, updated=True, connection_id=cid, changed_fields=changed,
-        previous=strip_platform(existing)),
+        previous=strip_platform(existing), **extra),
         warnings=warnings, ignored=ignored)
 
 
@@ -1089,11 +1357,6 @@ async def delete_connection(store, cfg, connection_id=None, expected_tsp=None,
     cid = existing.get("connection_id")
     if existing.get("deleted"):
         return _ok("no_change", "The connection is already deleted.", changed=False)
-    if not _on_this_gateway(store, existing):
-        _reject("other_gateway",
-                [f"connection {existing.get('name')!r} belongs to gateway "
-                 f"{existing.get('gateway_id')}"],
-                "Call delete_connection with that gateway's device_key.")
     _check_expected(expected_tsp, existing, "get_connection")
     users = [a for a in _live(await snap.rows(ASSETS))
              if str(a.get("connection_id")) == str(cid)]
@@ -1109,20 +1372,40 @@ async def delete_connection(store, cfg, connection_id=None, expected_tsp=None,
     tombstone = {column: None for column in cfg.secret_columns}
     tombstone.update(connection_id=cid)
     tombstone = _stamp(tombstone, actor, deleted=True)
+    # A connection of another gateway is deleted here too (see
+    # update_connection); no asset is on it, so nothing is left to check.
+    elsewhere = None
+    if _is_elsewhere(store, existing):
+        elsewhere = _elsewhere(
+            store, [existing],
+            f"connection {existing.get('name')!r} belongs to {_gateway_label(existing)}",
+            f"{_gateway_names([existing])} closes the connection", dry_run=dry_run)
+    elsewhere = await _named(snap, elsewhere)
+    extra = {"applies_elsewhere": elsewhere} if elsewhere else {}
     if dry_run:
-        return _ok("dry_run", f"Would delete connection {existing.get('name')!r}; "
-                   "nothing was written. Confirm with the user, then re-call with "
-                   "dry_run=false.", changed=True, previous=strip_platform(existing))
+        hint = (f"Would delete connection {existing.get('name')!r}; nothing was "
+                "written. Confirm with the user, then re-call with dry_run=false.")
+        return _ok("dry_run", _elsewhere_hint(hint, elsewhere) if elsewhere else hint,
+                   changed=True, previous=strip_platform(existing), **extra)
     summary, failure = await _apply(
         store, actor, [(CONNECTIONS, tombstone)],
         f"deleted connection {existing.get('name')!r}",
-        f"deleted connection '{existing.get('name')}'")
+        f"deleted connection '{existing.get('name')}'", elsewhere=elsewhere)
     if failure:
         return failure
-    return _done("deleted", "Deleted: the gateway closes the connection. To undo, "
-                 "call create_connection with the values in 'previous' and the "
-                 "same connection_id.",
-                 summary, connection_id=cid, previous=strip_platform(existing))
+    hint = ("Deleted: the gateway closes the connection. To undo, call "
+            "create_connection with the values in 'previous' and the same "
+            "connection_id.")
+    if elsewhere:
+        # create_connection makes a connection on the gateway it runs on, so
+        # this gateway cannot bring the other one's connection back.
+        hint = _elsewhere_hint("Deleted.", elsewhere) + (
+            " To undo, save it again on the board, or call create_connection with the "
+            "values in 'previous' and the same connection_id through "
+            f"{await _gateway_said(snap, existing)}: a connection is created on the "
+            "gateway the call runs on.")
+    return _done("deleted", hint, summary, connection_id=cid,
+                 previous=strip_platform(existing), **extra)
 
 
 # ==========================================================================
@@ -2278,20 +2561,24 @@ async def _resolve_refs(store, cfg, snap, candidate, asset_id, pending_connectio
             found = _index(connections, "connection_id").get(str(cid).strip()) \
                 or _index(connections, "connection_id").get(str(cid).strip().lower())
             if found is None:
+                # By name: this gateway's connection first, else the one
+                # connection of the project with that name.
                 named = [c for c in _live(connections)
-                         if (c.get("name") or "").strip() == str(cid).strip()
-                         and _same_gateway(c.get("gateway_id"), store.device_key)]
-                found = named[0] if len(named) == 1 else None
+                         if (c.get("name") or "").strip() == str(cid).strip()]
+                named = [c for c in named if _on_this_gateway(store, c)] or named
+                if len(named) > 1:
+                    _ambiguous("connection", "connection_id", str(cid).strip(), named)
+                found = named[0] if named else None
             if found is None or found.get("deleted"):
                 _reject("not_found",
                         [f"connection {cid!r} "
                          + ("was deleted" if found is not None else "does not exist")],
-                        "Name a live connection (list_connections), or create one first.")
-            if not _on_this_gateway(store, found):
-                _reject("other_gateway",
-                        [f"connection {found.get('name')!r} belongs to gateway "
-                         f"{found.get('gateway_id')}"],
-                        "Call the asset tools with that gateway's device_key.")
+                        "Name a live connection (list_connections with all_gateways "
+                        "true shows every gateway's), or create one first.")
+            # A connection of another gateway is a connection like any other
+            # here: an asset belongs to the project and reaches its gateway
+            # through its connection (the caller says what that means for
+            # the change, see _elsewhere).
             candidate["connection_id"] = found.get("connection_id")
             connection = found
         else:
@@ -2489,7 +2776,8 @@ async def _plan_asset_datapoints(store, cfg, snap, asset, connection, type_row,
         report["generated_ids"] = generated_ids
     return {"writes": writes, "own_after": own_after, "live_own": live_own,
             "report": report, "warnings": warnings, "type_dps": type_dps,
-            "checked": set(checked), "removed": sorted(deletions)}
+            "checked": set(checked), "removed": sorted(deletions),
+            "listed": len(resolved)}
 
 
 def _merged_list(type_dps, own_rows):
@@ -2600,7 +2888,7 @@ async def _plan_asset_create(store, cfg, snap, fields, asset_id, datapoints, def
         _reject("limit_exceeded", [size], "Reduce the configuration size.")
     return {"id": aid, "row": asset_row, "writes": [(ASSETS, asset_row)] + dp_writes,
             "datapoints": report, "warnings": warnings, "ignored": ignored,
-            "name": name}
+            "name": name, "connection": connection}
 
 
 @_guarded
@@ -2718,9 +3006,12 @@ async def get_asset(store, cfg, asset_id=None):
         hint += " The asset is offline: detail holds the last error."
     if (status or {}).get("resolve_detail"):
         hint += " resolve_detail says why its last datapoint change was not applied."
-    if connection is not None and not _on_this_gateway(store, connection):
-        hint += (f" It is collected by gateway {connection.get('gateway_id')}: change "
-                 "it through that gateway's tools.")
+    if _is_elsewhere(store, connection):
+        hint += (f" It is collected by {await _gateway_said(snap, connection)}: call the changing "
+                 "tools with that gateway's device_key. When that gateway does not "
+                 "answer, call them with this one's: the change is saved and that "
+                 "gateway applies it when it is online; live_status and "
+                 "resolved_datapoints here are what it wrote last.")
     return _finish(_ok("ok", hint, **response), warnings=warnings)
 
 
@@ -2773,13 +3064,53 @@ def _deviations(type_row, type_dps, own_live):
     return entries
 
 
-def _require_local(store, connection, noun_name):
-    if connection is not None and not connection.get("deleted") \
-            and not _on_this_gateway(store, connection):
-        _reject("other_gateway",
-                [f"{noun_name} is on connection {connection.get('name')!r} of gateway "
-                 f"{connection.get('gateway_id')}"],
-                "Call the asset tools with that gateway's device_key.")
+def _asset_elsewhere(store, name, connection, effect, not_checked=(), dry_run=False,
+                     verb="is"):
+    """``applies_elsewhere`` (see ``_elsewhere``) of a change to the asset
+    ``name`` whose connection another gateway applies, else None. An asset
+    belongs to the project and reaches its gateway through its connection,
+    so it is changed through any gateway; what that gateway collects for it
+    shows only once that gateway is online."""
+    if not _is_elsewhere(store, connection):
+        return None
+    return _elsewhere(
+        store, [connection],
+        f"asset {name!r} {verb} on connection {connection.get('name')!r} of "
+        f"{_gateway_label(connection)}",
+        f"{_gateway_names([connection])} {effect}",
+        [*not_checked, _unchecked_result([connection])], dry_run=dry_run)
+
+
+def _move_elsewhere(store, name, before, after, dry_run=False):
+    """``applies_elsewhere`` of an asset that goes from the connection
+    ``before`` to ``after`` (either may be None) when another gateway than
+    this one stops or starts collecting it, else None."""
+    others = [c for c in (before, after) if _is_elsewhere(store, c)]
+    if not others:
+        return None
+    if _is_elsewhere(store, before) and _is_elsewhere(store, after) \
+            and _gateway_key(before.get("gateway_id")) == _gateway_key(after.get("gateway_id")):
+        return _elsewhere(
+            store, [after],
+            f"asset {name!r} moves from connection {before.get('name')!r} to "
+            f"{after.get('name')!r}, both of {_gateway_label(after)}",
+            f"{_gateway_names([after])} collects it through the new connection",
+            [_unchecked_result([after])], dry_run=dry_run)
+    def place(connection):
+        if connection is None or connection.get("deleted"):
+            return "no connection"
+        owner = ("this gateway" if _on_this_gateway(store, connection)
+                 else _gateway_label(connection))
+        return f"connection {connection.get('name')!r} of {owner}"
+    parts = []
+    if _is_elsewhere(store, before):
+        parts.append(f"{_gateway_names([before])} stops collecting it")
+    if _is_elsewhere(store, after):
+        parts.append(f"{_gateway_names([after])} starts collecting it")
+    return _elsewhere(
+        store, others,
+        f"asset {name!r} moves from {place(before)} to {place(after)}",
+        " and ".join(parts), [_unchecked_result(others)], dry_run=dry_run)
 
 
 @_guarded
@@ -2790,21 +3121,28 @@ async def create_asset(store, cfg, fields=None, asset_id=None, datapoints=None,
     snap = _Snapshot(store)
     plan = await _plan_asset_create(store, cfg, snap, fields, asset_id, datapoints,
                                     defaults, actor)
+    # An asset may go on a connection of another gateway (it belongs to the
+    # project); that gateway starts collecting it when it is online.
+    elsewhere = _asset_elsewhere(store, plan["name"], plan["connection"],
+                                 "starts collecting it", dry_run=dry_run, verb="goes")
+    elsewhere = await _named(snap, elsewhere)
+    extra = {"applies_elsewhere": elsewhere} if elsewhere else {}
     if dry_run:
-        return _finish(_ok("dry_run", "Valid - nothing was written. Show this to the "
-                           "user, then re-call with dry_run=false to apply.",
+        hint = ("Valid - nothing was written. Show this to the user, then re-call "
+                "with dry_run=false to apply.")
+        return _finish(_ok("dry_run", _elsewhere_hint(hint, elsewhere) if elsewhere else hint,
                            changed=True, asset_id=plan["id"], datapoints=plan["datapoints"],
-                           would_write=_preview(plan["writes"])),
+                           would_write=_preview(plan["writes"]), **extra),
                        warnings=plan["warnings"], ignored=plan["ignored"])
     summary, failure = await _apply(store, actor, plan["writes"],
                                     f"created asset {plan['name']!r}",
-                                    f"created asset '{plan['name']}'")
+                                    f"created asset '{plan['name']}'", elsewhere=elsewhere)
     if failure:
         return failure
-    return _finish(_done("applied", "Created. Call get_asset in ~15 seconds: "
-                         "live_status online means data is flowing.",
+    hint = "Created. Call get_asset in ~15 seconds: live_status online means data is flowing."
+    return _finish(_done("applied", _elsewhere_hint("Created.", elsewhere) if elsewhere else hint,
                          summary, created=True, asset_id=plan["id"], applied=plan["row"],
-                         datapoints=plan["datapoints"]),
+                         datapoints=plan["datapoints"], **extra),
                    warnings=plan["warnings"], ignored=plan["ignored"])
 
 
@@ -2862,8 +3200,6 @@ async def update_asset(store, cfg, asset_id=None, changes=None, expected_tsp=Non
                 "create_asset with this asset_id revives it.",
                 previous=strip_platform(existing))
     connections = _index(await snap.rows(CONNECTIONS), "connection_id")
-    _require_local(store, connections.get(str(existing.get("connection_id"))),
-                   f"asset {existing.get('name')!r}")
     _check_expected(expected_tsp, existing, "get_asset")
     _no_tree(changes)
     clean, ignored = _partition(changes, "asset_id", aid, ASSET_COLUMNS)
@@ -2903,22 +3239,37 @@ async def update_asset(store, cfg, asset_id=None, changes=None, expected_tsp=Non
                            "nothing was written.", changed=False),
                        warnings=warnings, ignored=ignored)
     payload = _stamp({c: row.get(c) for c in changed} | {"asset_id": aid}, actor)
-    if dry_run:
-        return _finish(_ok("dry_run", "Valid - nothing was written. Show the user the "
-                           "change, then re-call with dry_run=false.",
-                           changed=True, changed_fields=changed,
-                           would_write=_preview([(ASSETS, payload)])[0]["row"]),
-                       warnings=warnings, ignored=ignored)
     name = row.get("name") or existing.get("name")
+    # The asset's connection, before and after, may be another gateway's:
+    # the change is saved all the same, and that gateway applies it when it
+    # is online (a move between two gateways: one lets go, the other takes
+    # over, as when a board form saves the row).
+    before_connection = connections.get(str(existing.get("connection_id")))
+    if "connection_id" in changed:
+        elsewhere = _move_elsewhere(store, name, before_connection, connection,
+                                    dry_run=dry_run)
+    else:
+        elsewhere = _asset_elsewhere(store, name, before_connection,
+                                     "applies it to what it collects", dry_run=dry_run)
+    elsewhere = await _named(snap, elsewhere)
+    extra = {"applies_elsewhere": elsewhere} if elsewhere else {}
+    if dry_run:
+        hint = ("Valid - nothing was written. Show the user the change, then re-call "
+                "with dry_run=false.")
+        return _finish(_ok("dry_run", _elsewhere_hint(hint, elsewhere) if elsewhere else hint,
+                           changed=True, changed_fields=changed,
+                           would_write=_preview([(ASSETS, payload)])[0]["row"], **extra),
+                       warnings=warnings, ignored=ignored)
     text = ", ".join(f"{c} {v['from']!r} -> {v['to']!r}" for c, v in sorted(changed.items()))
     summary, failure = await _apply(store, actor, [(ASSETS, payload)],
                                     f"updated asset {name!r}: {text}",
-                                    f"updated asset '{name}': {text}")
+                                    f"updated asset '{name}': {text}", elsewhere=elsewhere)
     if failure:
         return failure
-    return _finish(_done("applied", "Updated. Verify with get_asset in ~15 seconds.",
+    hint = "Updated. Verify with get_asset in ~15 seconds."
+    return _finish(_done("applied", _elsewhere_hint("Saved.", elsewhere) if elsewhere else hint,
                          summary, updated=True, asset_id=aid, changed_fields=changed,
-                         previous=strip_platform(existing)),
+                         previous=strip_platform(existing), **extra),
                    warnings=warnings, ignored=ignored)
 
 
@@ -2939,7 +3290,6 @@ async def set_asset_datapoints(store, cfg, asset_id=None, datapoints=None, defau
                 "A deleted asset has no datapoints. create_asset revives it.")
     connection = _index(await snap.rows(CONNECTIONS), "connection_id").get(
         str(existing.get("connection_id")))
-    _require_local(store, connection, f"asset {existing.get('name')!r}")
     type_row = _index(await snap.rows(ASSET_TYPES), "asset_type_id").get(
         str(existing.get("asset_type_id")))
     entries, block = _parse_datapoint_list(datapoints, defaults)
@@ -2969,20 +3319,39 @@ async def set_asset_datapoints(store, cfg, asset_id=None, datapoints=None, defau
         return _finish(_ok("no_change", "The asset's datapoints already say this - "
                            "nothing was written.", changed=False, asset_id=aid,
                            datapoints=report), warnings=warnings)
-    if dry_run:
-        return _finish(_ok("dry_run", "Valid - nothing was written. Show the user the "
-                           "changes, then re-call with dry_run=false.",
-                           changed=True, asset_id=aid, datapoints=report,
-                           would_write=_preview(writes)), warnings=warnings)
     name = existing.get("name")
+    # The asset's connection may be another gateway's. The datapoints that
+    # gateway found on the device are known only as it listed them when it
+    # last ran (resolved_datapoints): the entries were matched against that
+    # list, and the response says so.
+    elsewhere = None
+    if _is_elsewhere(store, connection):
+        listed = planned["listed"]
+        elsewhere = _asset_elsewhere(
+            store, name, connection, "resolves the asset's list again",
+            [f"what {_gateway_names([connection])} finds on the device: the entries "
+             f"were matched against the datapoint list it wrote when it last ran "
+             f"({listed} datapoint(s)), which may differ when it is online again"],
+            dry_run=dry_run)
+    elsewhere = await _named(snap, elsewhere)
+    extra = {"applies_elsewhere": elsewhere} if elsewhere else {}
+    if dry_run:
+        hint = ("Valid - nothing was written. Show the user the changes, then re-call "
+                "with dry_run=false.")
+        return _finish(_ok("dry_run", _elsewhere_hint(hint, elsewhere) if elsewhere else hint,
+                           changed=True, asset_id=aid, datapoints=report,
+                           would_write=_preview(writes), **extra), warnings=warnings)
     summary, failure = await _apply(store, actor, writes,
                                     f"changed the datapoints of asset {name!r}",
-                                    f"changed the datapoints of asset '{name}'")
+                                    f"changed the datapoints of asset '{name}'",
+                                    elsewhere=elsewhere)
     if failure:
         return failure
-    return _finish(_done("applied", "Saved. The gateway resolves the asset's list "
-                         "again; verify with get_asset in ~15 seconds.",
-                         summary, asset_id=aid, datapoints=report), warnings=warnings)
+    hint = ("Saved. The gateway resolves the asset's list again; verify with get_asset "
+            "in ~15 seconds.")
+    return _finish(_done("applied", _elsewhere_hint("Saved.", elsewhere) if elsewhere else hint,
+                         summary, asset_id=aid, datapoints=report, **extra),
+                   warnings=warnings)
 
 
 @_guarded
@@ -2998,7 +3367,6 @@ async def delete_asset(store, cfg, asset_id=None, expected_tsp=None, dry_run=Fal
         return _ok("no_change", "The asset is already deleted.", changed=False)
     connection = _index(await snap.rows(CONNECTIONS), "connection_id").get(
         str(existing.get("connection_id")))
-    _require_local(store, connection, f"asset {existing.get('name')!r}")
     _check_expected(expected_tsp, existing, "get_asset")
     own = _live(await snap.rows(ASSET_DATAPOINTS, asset_id=aid))
     writes = [(ASSETS, _stamp({"asset_id": aid}, actor, deleted=True))]
@@ -3007,22 +3375,37 @@ async def delete_asset(store, cfg, asset_id=None, expected_tsp=None, dry_run=Fal
                                          actor, deleted=True)) for r in own]
     previous = strip_platform(existing)
     previous_datapoints = [mr.row_to_entry(r, "asset") for r in own]
+    # An asset on a connection of another gateway is deleted here too: that
+    # gateway stops collecting it when it is online (an asset deleted while
+    # its gateway was not running is cleaned up at its next start).
+    elsewhere = _asset_elsewhere(
+        store, existing.get("name"), connection,
+        "stops collecting it and marks its resolved datapoints and its state deleted",
+        dry_run=dry_run)
+    elsewhere = await _named(snap, elsewhere)
+    extra = {"applies_elsewhere": elsewhere} if elsewhere else {}
     if dry_run:
-        return _ok("dry_run", f"Would delete asset {existing.get('name')!r} and its "
-                   f"{len(own)} own datapoint row(s); its readings stay. Confirm with "
-                   "the user, then re-call with dry_run=false.",
+        hint = (f"Would delete asset {existing.get('name')!r} and its {len(own)} own "
+                "datapoint row(s); its readings stay. Confirm with the user, then "
+                "re-call with dry_run=false.")
+        return _ok("dry_run", _elsewhere_hint(hint, elsewhere) if elsewhere else hint,
                    changed=True, previous=previous,
-                   previous_datapoints=previous_datapoints)
+                   previous_datapoints=previous_datapoints, **extra)
     summary, failure = await _apply(store, actor, writes,
                                     f"deleted asset {existing.get('name')!r}",
-                                    f"deleted asset '{existing.get('name')}'")
+                                    f"deleted asset '{existing.get('name')}'",
+                                    elsewhere=elsewhere)
     if failure:
         return failure
-    return _done("deleted", "Deleted: the gateway stops collecting it; its readings "
-                 "stay and the name can be reused. To undo, call create_asset with "
-                 "'previous' as fields, the same asset_id and previous_datapoints.",
-                 summary, asset_id=aid, previous=previous,
-                 previous_datapoints=previous_datapoints)
+    undo = ("To undo, call create_asset with 'previous' as fields, the same asset_id "
+            "and previous_datapoints.")
+    hint = ("Deleted: the gateway stops collecting it; its readings stay and the name "
+            "can be reused. " + undo)
+    if elsewhere:
+        hint = _elsewhere_hint("Deleted; its readings stay and the name can be reused.",
+                               elsewhere) + " " + undo
+    return _done("deleted", hint, summary, asset_id=aid, previous=previous,
+                 previous_datapoints=previous_datapoints, **extra)
 
 
 @_guarded
