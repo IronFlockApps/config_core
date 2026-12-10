@@ -79,10 +79,9 @@ async def install_all(h, text):
     return dry, await install(h, text, **args)
 
 
-def test_the_new_tools_have_default_topics_and_the_version_is_3_3_0():
+def test_the_new_tools_have_default_topics():
     assert MODEL_TOPICS["export_type"] == "app_asset_types.export"
     assert MODEL_TOPICS["import_type"] == "app_asset_types.import"
-    assert config_core.__version__ == "3.3.0"
 
 
 # ---------------------------------------------------------------- the format

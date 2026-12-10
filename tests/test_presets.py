@@ -57,7 +57,13 @@ def _live_ids(fake, tid):
 
 
 def test_the_version():
-    assert config_core.__version__ == "3.3.0"
+    """The package and pyproject.toml name the same version; a release
+    changes both and nothing here."""
+    import pathlib
+    import re
+    text = (pathlib.Path(__file__).resolve().parent.parent / "pyproject.toml").read_text()
+    declared = re.search(r'^version = "([^"]+)"', text, re.M).group(1)
+    assert config_core.__version__ == declared
 
 
 @pytest.mark.parametrize("a, b, expected", [
