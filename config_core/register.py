@@ -77,6 +77,14 @@ MODEL_TOPICS = {
     "create_asset_with_connection": "app_asset_instances.create_with_connection",
 }
 
+# 3.4: the asset-model tools that store a file, registered only when the app
+# names a namespace for them (register_asset_model_tools' export_namespace).
+# Kept out of MODEL_TOPICS, which apps read as "every topic the gateway
+# registers": an app that names no namespace registers exactly what it did.
+FILE_TOPICS = {
+    "export_type_file": "app_asset_types.export_file",
+}
+
 
 async def register_asset_tools(ironflock, validate, topics=DEFAULT_TOPICS,
                                name_pattern=ASSET_NAME_PATTERN,
@@ -236,7 +244,8 @@ async def register_asset_model_tools(ironflock, *, connection_columns=(),
                                      name_pattern=ASSET_NAME_PATTERN,
                                      max_connections=200, max_assets=1000,
                                      max_types=500, device_key=None,
-                                     bundled_presets=None):
+                                     bundled_presets=None, import_namespaces=(),
+                                     export_namespace=None):
     """Register the asset-model tools (collector_core >= 4.0 tables:
     ``connections``, ``asset_types``, ``asset_type_datapoints``,
     ``asset_instances``, ``asset_datapoints``; ``resolved_datapoints`` and
@@ -279,11 +288,27 @@ async def register_asset_model_tools(ironflock, *, connection_columns=(),
     ``{"preset": name, "asset_type_id": id}``. ``import_type`` refuses a file
     that claims such a preset name or type id, because the app would write
     it back. An app that loads no presets passes nothing.
+
+    Type files in the app's file storage (3.4, see README "Type files in
+    the app's file storage"):
+
+    * ``import_namespaces`` -- the file namespaces ``import_type`` may read a
+      stored file from (``namespace`` and ``key``, as an IronFlock chat tile
+      with ``fileNamespace`` names an attached file). None by default: a
+      stored file is then refused (``files_unavailable``) and only pasted
+      text is taken.
+    * ``export_namespace`` -- the namespace ``export_type_file`` stores an
+      exported file in (it must accept ``application/yaml``). The tool, on
+      ``FILE_TOPICS["export_type_file"]``, is registered only when this is
+      set; ``topics`` may rename or drop it like the others.
     """
     merged = dict(MODEL_TOPICS)
-    merged.update(topics or {})
+    if export_namespace:
+        merged.update(FILE_TOPICS)
+    merged.update({op: topic for op, topic in (topics or {}).items()
+                   if op in MODEL_TOPICS or (export_namespace and op in FILE_TOPICS)})
     wanted = {op: topic for op, topic in merged.items()
-              if op in MODEL_TOPICS and topic}
+              if (op in MODEL_TOPICS or op in FILE_TOPICS) and topic}
     for label, hook in (("validate_connection", validate_connection),
                         ("validate_datapoint", validate_datapoint)):
         if hook is not None and not callable(hook):
@@ -302,6 +327,7 @@ async def register_asset_model_tools(ironflock, *, connection_columns=(),
             secret_columns=secret_columns, name_pattern=name_pattern,
             max_connections=max_connections, max_assets=max_assets,
             max_types=max_types, bundled_presets=bundled_presets,
+            import_namespaces=import_namespaces, export_namespace=export_namespace,
         )
         return store, model_handlers(store, cfg)
 

@@ -8,7 +8,9 @@ datapoints catalog, datapoint_settings, assetstatus);
 ``register_config_tools`` manages any named-row config table.
 ``register_asset_model_tools`` serves the asset model of collector_core >= 4.0
 (connections, asset types as YAML, assets keyed by generated ids);
-``export_type`` / ``import_type`` move a type as a file (3.3);
+``export_type`` / ``import_type`` move a type as a file (3.3), also through
+the app's file storage (3.4: ``export_type_file``, a stored file's
+``namespace`` and ``key``);
 ``parse_datapoint_document`` checks a type document or an asset's datapoint
 list with the same rules, without a store.
 See README.md for the full contract.
@@ -42,6 +44,7 @@ from .typefiles import (
 )
 from .register import (
     DEFAULT_TOPICS,
+    FILE_TOPICS,
     MODEL_TOPICS,
     register_asset_model_tools,
     register_asset_tools,
@@ -61,6 +64,7 @@ __all__ = [
     "EXPLICIT_DATAPOINT_ID_PATTERN",
     "DEFAULT_TOPICS",
     "MODEL_TOPICS",
+    "FILE_TOPICS",
     "RECOMMENDED_PROMPT_GUIDANCE",
     "SQL_DIAGNOSTICS_GUIDANCE",
     "DatapointDocument",

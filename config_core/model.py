@@ -27,6 +27,7 @@ import json
 import re
 
 from . import model_rows as mr
+from . import stored_files as sf
 from . import typefiles as tf
 from .collector import _coerce_core
 from .documents import (
@@ -123,8 +124,16 @@ class ModelConfig:
     def __init__(self, connection_columns=(), validate_connection=None,
                  validate_datapoint=None, secret_columns=(),
                  name_pattern=ASSET_NAME_PATTERN, max_connections=200,
-                 max_assets=1000, max_types=500, bundled_presets=None):
+                 max_assets=1000, max_types=500, bundled_presets=None,
+                 import_namespaces=(), export_namespace=None):
         self.bundled_presets = bundled_presets
+        # 3.4: the file namespaces import_type may read a stored type file
+        # from (none: a stored file is refused), and the one export_type_file
+        # stores an exported file in (None: no such tool).
+        if isinstance(import_namespaces, str):
+            import_namespaces = (import_namespaces,)
+        self.import_namespaces = tuple(n for n in (import_namespaces or ()) if n)
+        self.export_namespace = export_namespace or None
         self.connection_columns = tuple(
             c for c in connection_columns
             if c not in CONNECTION_CORE_COLUMNS
@@ -1897,6 +1906,40 @@ async def export_type(store, cfg, asset_type_id=None):
                datapoint_count=len(_live(dps)), **extra)
 
 
+@_guarded
+async def export_type_file(store, cfg, asset_type_id=None):
+    """``export_type``, stored as a file in the app's export namespace
+    (3.4): the response has ``url`` (a link the user opens), ``namespace``,
+    ``key``, ``file_name`` and ``bytes`` instead of ``file``. Each call
+    stores a new file under a key of its own; nothing in a table changes.
+    Where the deployment gives no link (``url`` null) the text is returned
+    as ``file`` as well."""
+    response = await export_type(store, cfg, asset_type_id)
+    if not response.get("ok"):
+        return response
+    text = response.pop("file")
+    try:
+        stored = await sf.store_type_file(store.ironflock, cfg.export_namespace,
+                                          response["file_name"], text)
+    except sf.FileProblem as p:
+        out = _file_problem(p)
+        out.pop("result", None)
+        return out
+    response.update(stored, stored=True)
+    if stored["url"]:
+        response["hint"] = (
+            f"Give the user the link (url) to download {stored['file_name']}; it opens for "
+            "people signed in to IronFlock who may read this app's data. The stored file is "
+            "a copy and is deleted after a while: export again for a new link. "
+            + response["hint"].replace("Give the file to the user as text to save (for "
+                                       "example as file_name); importing", "Importing"))
+    else:
+        response["file"] = text
+        response["hint"] = ("This installation gives no download link: give the user the "
+                            "file as text to save as file_name. " + response["hint"])
+    return response
+
+
 def _plan_fields(response):
     return {k: response[k] for k in _PLAN_FIELDS if k in response}
 
@@ -1942,11 +1985,49 @@ async def _stored_type(snap, tid):
     return types, by_id.get(tid) or by_id.get(tid.lower())
 
 
+def _file_problem(p):
+    """The response of a ``stored_files.FileProblem``."""
+    if p.failed:
+        return _failed(p.code, "; ".join(p.problems), p.hint, result="refused",
+                       problems=p.problems, **p.extra)
+    return _rejected(p.code, p.problems, p.hint, result="refused", **p.extra)
+
+
+async def _file_source(store, cfg, file, namespace, key):
+    """(text, source) of an import: the ``file`` text, or the stored file
+    ``namespace``/``key`` (3.4). Exactly one of the two."""
+    stored = not (mr.empty(namespace) and mr.empty(key))
+    given = file is not None and not (isinstance(file, str) and not file.strip())
+    if stored and given:
+        _refuse("invalid_value",
+                ["give the type file one way: as file (the text) or as namespace and key "
+                 "(a stored file), not both"],
+                "An attached file is passed as namespace and key; pasted text as file.")
+    if not stored:
+        if not given:
+            _refuse("invalid_value",
+                    ["no type file: pass file (the YAML text), or namespace and key of a "
+                     "file attached in the chat"],
+                    "Ask the user to attach the type file in the chat or to paste its text.")
+        return file, None
+    if mr.empty(namespace) or mr.empty(key):
+        _refuse("invalid_value", ["namespace and key belong together: give both, as the chat "
+                                  "named the attached file"],
+                "Pass namespace and key exactly as the chat gave them.")
+    try:
+        return await sf.read_type_file(store.ironflock, cfg.import_namespaces, namespace, key)
+    except sf.FileProblem as p:
+        raise _Reject(_file_problem(p)) from None
+
+
 @_guarded
 async def import_type(store, cfg, file=None, dry_run=False, confirm=None,
-                      configured_by=None):
+                      configured_by=None, namespace=None, key=None):
     """Import a type file (``export_type``, or a machine builder's preset
-    file).
+    file), given as text (``file``) or, since 3.4, as a stored file
+    (``namespace`` and ``key``: a file attached in the app's chat tile, read
+    from a namespace the app allows; ``stored_files``). After the text is
+    read both take the same path; a stored file's response has ``source``.
 
     * **A plain file** (no preset name) is written under its ids like
       ``put_type``. A new type is written at once; a stored type of the
@@ -1967,6 +2048,17 @@ async def import_type(store, cfg, file=None, dry_run=False, confirm=None,
     if confirm is not None and not isinstance(confirm, str):
         _reject("invalid_value", ["confirm must be the text a dry run returned"],
                 "Pass the confirm of the dry run, or leave it out.")
+    file, source = await _file_source(store, cfg, file, namespace, key)
+    try:
+        response = await _import_text(store, cfg, file, dry_run, confirm, actor)
+    except _Reject as r:
+        response = r.response
+    if source is not None:
+        response["source"] = source
+    return response
+
+
+async def _import_text(store, cfg, file, dry_run, confirm, actor):
     if isinstance(file, str) and len(file.encode("utf-8")) > tf.MAX_FILE_BYTES:
         _refuse("limit_exceeded",
                 [f"the file is larger than {tf.MAX_FILE_BYTES // 1024} KiB"],
@@ -3015,7 +3107,11 @@ _OPERATIONS = {
                               "configured_by"), True),
     "export_type": (export_type, ("asset_type_id",), False),
     # import_type takes cfg.lock itself (write_preset_type does too)
-    "import_type": (import_type, ("file", "dry_run", "confirm", "configured_by"), False),
+    "import_type": (import_type, ("file", "dry_run", "confirm", "configured_by",
+                                  "namespace", "key"), False),
+    # 3.4, registered only with an export namespace (FILE_TOPICS); writes no
+    # table, so it needs no lock
+    "export_type_file": (export_type_file, ("asset_type_id",), False),
     "list_assets": (list_assets, ("connection_id", "asset_type_id", "include_deleted"), False),
     "get_asset": (get_asset, ("asset_id",), False),
     "create_asset": (create_asset, ("fields", "asset_id", "datapoints", "defaults",

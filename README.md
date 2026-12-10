@@ -189,6 +189,7 @@ failed = await register_asset_model_tools(
     # secret_columns=(), topics=None, name_pattern=ASSET_NAME_PATTERN,
     # max_connections=200, max_assets=1000, max_types=500,
     # device_key=None, bundled_presets=None,
+    # import_namespaces=(), export_namespace=None,     # 3.4, type files in file storage
 )
 ```
 
@@ -209,6 +210,13 @@ raises, like the other entry points. It can run next to
   its start: a list, or a callable returning one, of `{"preset": name,
   "asset_type_id": id}`. `import_type` refuses a file that claims such a
   name or id (see [Types as files](#types-as-files-export_type-and-import_type)).
+- `import_namespaces` (3.4) — the file namespaces `import_type` may read a
+  stored type file from (`namespace` and `key`, as a chat tile with
+  `fileNamespace` names an attached file). None by default: a stored file is
+  refused (`files_unavailable`) and only pasted text is taken.
+- `export_namespace` (3.4) — the namespace `export_type_file` stores an
+  exported file in; the tool is registered only when it is set. See [Type
+  files in the app's file storage](#type-files-in-the-apps-file-storage-34).
 - `max_connections` caps the live connections per gateway, `max_assets`
   and `max_types` the live assets and types of the project.
 
@@ -298,7 +306,8 @@ everything, write nothing, return `would_write`) and `configured_by`.
 | `put_type` | `app_asset_types.put` | `document`, `asset_type_id`?, `expected_tsp`, `dry_run` | `asset_type_id`, `created`, `type_changes`, `datapoints` {`added`, `changed`, `removed`, `unchanged`}, `generated_ids`, `affected_assets`, `affected_count` (3.1, see [What a type change reaches](#what-a-type-change-reaches)) |
 | `copy_type` (3.1) | `app_asset_types.copy` | `asset_type_id`, `name`, `description`?, `dry_run` | as `put_type`, plus `copied_from` {`asset_type_id`, `name`, `preset`, `preset_version`}; since 3.2 the copy of a preset records `preset` and `preset_version` |
 | `export_type` (3.3) | `app_asset_types.export` | `asset_type_id` | `file` (the type file as YAML text), `file_name`, `kind`, `bytes`, `datapoint_count`; see [Types as files](#types-as-files-export_type-and-import_type) |
-| `import_type` (3.3) | `app_asset_types.import` | `file`, `dry_run`, `confirm`, `configured_by` | `result` (`written`, `would_write`, `unchanged`, `ignored`, `refused`), `kind`, `needs_confirmation`, `confirm`, and `put_type`'s fields (`asset_type_id`, `type_changes`, `datapoints`, `affected_assets`, ...); a preset file also `outdated_copies` |
+| `import_type` (3.3) | `app_asset_types.import` | `file`, or (3.4) `namespace` and `key`; `dry_run`, `confirm`, `configured_by` | `result` (`written`, `would_write`, `unchanged`, `ignored`, `refused`), `kind`, `needs_confirmation`, `confirm`, and `put_type`'s fields (`asset_type_id`, `type_changes`, `datapoints`, `affected_assets`, ...); a preset file also `outdated_copies`; a stored file (3.4) also `source` |
+| `export_type_file` (3.4, only with `export_namespace`) | `app_asset_types.export_file` (`FILE_TOPICS`) | `asset_type_id` | as `export_type`, with `url`, `namespace`, `key`, `stored: true` instead of `file`; see [Type files in the app's file storage](#type-files-in-the-apps-file-storage-34) |
 | `delete_type` | `app_asset_types.delete` | `asset_type_id`, `expected_tsp`, `dry_run` | `previous_yaml` |
 | `list_assets` | `app_asset_instances.list` | `connection_id`, `asset_type_id`, `include_deleted` | `assets` (with `connection_name`, `gateway_id`, `type_name`, `live_status`) |
 | `get_asset` | `app_asset_instances.get` | `asset_id` | `asset`, `connection`, `asset_type` (3.2: with `preset_type`, `preset_installed_version`, `preset_outdated`), `own_datapoints`, `deviations` (3.1, see [An asset's own datapoints](#an-assets-own-datapoints)), `resolved_datapoints` (at most 500; `resolved_count`), `live_status`, `checks`, `_meta` |
@@ -325,6 +334,9 @@ the call: `status: failed`, `code: write_failed`, with `written` and
   app ships.
 - `confirmation_required` (3.3) — an import that overwrites a stored type
   without the `confirm` of its dry run.
+- `files_unavailable`, `namespace_not_allowed`, `not_text`,
+  `file_read_failed` and `file_write_failed` (3.4) — type files in the app's
+  file storage, see [there](#type-files-in-the-apps-file-storage-34).
 
 **Fields.** A connection: `name`, `collect_interval` (whole seconds >= 1),
 `enabled`, `demo_mode` and the app's columns; created with
@@ -686,6 +698,110 @@ answers with `result`:
   is a claim; nothing checks that the preset exists here.
 - **Locks.** `import_type` takes the registration's lock itself; it is not
   wrapped as a mutating operation (`write_preset_type` takes the same lock).
+
+### Type files in the app's file storage (3.4)
+
+An IronFlock chat tile (widget-aichat 1.1 with `fileNamespace`) stores every
+file a user attaches to a message in that file namespace of the app, under
+`<conversation id>/<random>/<file name>`, and tells the agent each stored
+file's namespace and key, "to pass to a tool that takes a file". The
+platform assistant stores nothing; there the user still pastes the text.
+
+**Import from a stored file.** `import_type` takes `namespace` and `key`
+instead of `file`: exactly one source per call (both, neither, or a
+namespace without a key are `invalid_value`). They are named exactly as
+the agent is told them, top-level and not nested, so an agent passes them
+on unchanged, and so the next tool that takes a file can take the same two.
+The gateway reads the file with the SDK's file store
+(`ironflock.files`), and from then on everything is the path of pasted
+text: the dry run, the `confirm` (it fingerprints the file's content and the
+change, not where the file came from, so a stored file's dry run and pasted
+text of the same file share it) and every code. The response carries
+`source` (`namespace`, `key`, `file_name`, `bytes`). Before a byte is read:
+
+| Code | When |
+|---|---|
+| `files_unavailable` | the app allows no namespace (`import_namespaces` empty, the default), or the SDK handle has no file store |
+| `namespace_not_allowed` | the namespace is not one of `import_namespaces` (`allowed_namespaces` lists them) |
+| `invalid_value` | a key with an empty, `.` or `..` segment, a leading or trailing `/`, a `\` or a control character, or over 900 bytes |
+| `not_found` | the file service has no such file (never stored, deleted, or expired where the app's namespace sets a retention) |
+| `limit_exceeded` | the file service reports more than `MAX_FILE_BYTES` (512 KiB), checked with `files.stat` before the file is read, and again on the bytes read |
+| `not_text` | the stored content type is `application/pdf`, `image/*`, `video/*` or `audio/*`, or the bytes are not UTF-8 text (a UTF-8 byte order mark is dropped; NUL is refused). The problem says what the bytes look like (a PDF, a PNG, a zip archive, UTF-16, ...) |
+| `file_read_failed` | `status: failed`: the file service refused or did not answer within `FILE_IO_TIMEOUT` (15 s); `file_error` is the service's code (`NOT_AUTHORIZED`, `NO_SUCH_NAMESPACE`, `TIMEOUT`, ...) |
+
+No refusal or failure of these steps carries the file's content or the file
+service's prose (only its code). After the text is read, the import answers
+as it does for pasted text: a dry run shows the type it would write, and a
+parse error names the line.
+
+**What the namespace limit guards, and what it does not.** The tool cannot
+know which conversation, or which user, a key belongs to: a tool call
+carries no conversation. The platform checks that when the message is sent
+(the AI service accepts a stored file only in the tile's own namespace and
+under the conversation's own key prefix), but a tool call is an RPC that any
+caller allowed to call the app's device functions can make with any key. So
+the guard here is the namespace: the gateway reads only from the namespaces
+the app names, which hold only files users attached in the app's chat (and
+the app's own exports), never another namespace of the app (device
+documents, form uploads) or another app's. Inside that namespace a caller
+who knows the key of another conversation's file can import it; what comes
+back is what a dry run shows of a type file (a file that is not one is
+refused without its content). People with read access to the app's data can
+open every file of the namespace by its link anyway, so this is no wider
+than the namespace's own access, provided the namespace holds only chat
+attachments and exports. Do not allow a namespace that holds anything else.
+
+**Export to a stored file.** `export_type_file` (`asset_type_id`) stores the
+file of `export_type` in `export_namespace` as `application/yaml`, under
+`type-exports/<YYYY-MM-DD>/<32 random hex digits>/<file name>`, and returns
+`url` (the permanent link from `files.put`, which opens for people signed in
+to IronFlock with read access to the app's data; a download is named after
+the last segment), `namespace`, `key`, `file_name`, `bytes`, `stored: true`
+and `export_type`'s other fields, without `file`. The random segment keeps
+every export apart (a put replaces what a key holds); the path holds the
+type's file name, which is not secret, and no id or user. Where the
+deployment has no file edge (a plain-HTTP appliance) `url` is null and the
+text comes back as `file` too. A refused store is `status: failed`,
+`code: file_write_failed` with `file_error` (`CONTENT_TYPE_NOT_ALLOWED`:
+the namespace must accept `application/yaml`; `QUOTA_EXCEEDED`, ...).
+
+**A second topic, not a parameter.** `export_type` stays read-only and
+unchanged. A file write is not a read, and IronFlock's tool annotations
+allow `readOnlyHint: true` only for reads, the same for every alias of one
+topic; a `store` parameter on `export_type` would have turned the plain
+export into a write as well. So the stored export is its own tool on its own
+topic, `FILE_TOPICS["export_type_file"]` (`app_asset_types.export_file`),
+registered only when the app names `export_namespace`. It is kept out of
+`MODEL_TOPICS`, which apps read as "every topic the gateway registers": an
+app that names no namespace registers exactly the topics of 3.3. Mark it
+`readOnlyHint: false`, `destructiveHint: false` (it adds a new file and
+never replaces one), `idempotentHint: false` (each call stores another
+file) and `openWorldHint: false` (the app's own file storage). It takes no
+lock and writes no table.
+
+```yaml
+    export_type_file:
+      title: Export asset type as a download link
+      annotations:
+        readOnlyHint: false
+        destructiveHint: false
+        idempotentHint: false
+        openWorldHint: false
+      topic: app_asset_types.export_file
+      parameters:
+        type: object
+        properties:
+          device_key: {type: integer, description: Any gateway running this app.}
+          asset_type_id: {type: string, description: The type's id, or its exact name.}
+        required: [device_key, asset_type_id]
+        additionalProperties: false
+```
+
+The app declares the namespace under `files:` in its `data-template.yml`.
+For a chat tile's `fileNamespace` its `contentTypes` must take whatever users
+attach there, not only YAML (the tile refuses every file the namespace does
+not take); the 512 KiB limit is the tool's. A browser that knows no type for
+a file (often `.yml`) stores it as `application/octet-stream`.
 
 ### An asset's own datapoints
 
@@ -1566,6 +1682,20 @@ Semver is judged by the app- and agent-facing contract:
 - **MINOR** — new optional response fields, parameters, tools or topics,
   and inputs accepted that were refused before (3.1: ids in upper or mixed
   case given explicitly).
+
+**3.4.0** (minor, nothing 3.3.0 accepts is refused, no response field
+removed or renamed): type files in the app's file storage (see
+[there](#type-files-in-the-apps-file-storage-34)). `import_type` also takes
+a stored file as `namespace` and `key` (appended to its positional order),
+read only from the new optional `import_namespaces` of
+`register_asset_model_tools` (none by default), and answers it with
+`source`; the new tool `export_type_file` on `app_asset_types.export_file`
+(`FILE_TOPICS`, registered only with the new optional `export_namespace`;
+`MODEL_TOPICS` is unchanged) stores the exported file and returns its link.
+New codes `files_unavailable`, `namespace_not_allowed`, `not_text`,
+`file_read_failed` and `file_write_failed`. A call to `import_type` without
+any file now says "no type file" instead of "the file must be YAML text"
+(same code, `invalid_value`).
 
 **3.3.0** (minor, nothing 3.2.0 accepts is refused, no response field
 removed or renamed): types as files (see [Types as
